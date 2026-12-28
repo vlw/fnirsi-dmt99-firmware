@@ -104,6 +104,8 @@ const MASK_TAIL_TICKS: u32 = 25;
 /// Upper bound of one masking stretch, should the chip never answer.
 const MASK_MAX_TICKS: u32 = 300;
 
+const EMPTY: &str = "\n БАТАРЕЯ СЕЛА.\n ПРИБОР ВЫКЛЮЧАЕТСЯ.\n\n\n THE BATTERY IS EMPTY.\n SWITCHING OFF.";
+
 /// Drive the buzzer to `want` if it is not already there.
 fn apply_sound(cur: &mut Sound, want: Sound, duty: u32) {
     if *cur == want {
@@ -118,6 +120,7 @@ fn apply_sound(cur: &mut Sound, want: Sound, duty: u32) {
     *cur = want;
 }
 
+#[inline(never)]
 fn redraw_rows(app: &App, inp: &Inputs, rows: (i32, i32)) {
     // SAFETY: single-threaded, no interrupts; STRIP and PANEL are only used here.
     let (strip, panel) = unsafe { (&mut *core::ptr::addr_of_mut!(STRIP), &mut *core::ptr::addr_of_mut!(PANEL)) };
@@ -128,8 +131,8 @@ fn read_inputs() -> Inputs {
     Inputs { battery_mv: battery::millivolts(), charging: battery::charging() }
 }
 
-fn apply_backlight(s: &Settings) {
-    backlight::set(BACKLIGHT[s.brightness as usize - 1]);
+fn apply_backlight(app: &App) {
+    backlight::set(if app.silent() { 100 } else { BACKLIGHT[app.s.brightness as usize - 1] });
 }
 
 /// Finish the recording, save settings, play the power-off beep if enabled, cut power.
@@ -137,7 +140,7 @@ fn shutdown(app: &mut App) -> ! {
     app.log.stop();
     app.log.flush(&mut log_flash::Log);
     settings_flash::save(&app.s.to_bytes());
-    if app.s.off_beep {
+    if app.s.off_beep && !app.silent() {
         buzzer::on(app.s.beep_duty());
         delay_ms(500);
         buzzer::off();
@@ -166,7 +169,9 @@ extern "C" fn main() -> ! {
     let mut link = Link::new();
     let mut wire = Wire::new();
     redraw_rows(&app, &inp, (0, ui::H));
-    apply_backlight(&app.s);
+    apply_backlight(&app);
+    let mut dark = false; // the panel sleeps, in quiet mode
+    watchdog::start();
 
     let mut stream = Stream::default();
     let mut last = timer::now();
@@ -192,6 +197,7 @@ extern "C" fn main() -> ! {
             link.poll(app.log.used() as u32 * ui::log::PAGE as u32 * 4);
             now = timer::now();
         }
+        watchdog::feed();
         let elapsed = now.wrapping_sub(last);
         last = now;
         idle = idle.saturating_add(elapsed);
@@ -213,11 +219,17 @@ extern "C" fn main() -> ! {
             dirty = true;
             trace::add(b'U', plugged as u8);
         }
-        if plugged || app.log.recording() {
+        if plugged || app.log.recording() || wire.talked() {
             idle = 0;
         }
         keys::set_instant(app.in_game());
-        let pressed = keys::poll(elapsed.min(u16::MAX as u32) as u16);
+        let mut pressed = keys::poll(elapsed.min(u16::MAX as u32) as u16);
+        if pressed.is_some() && app.wake() {
+            // in quiet mode a key only brings the screen back, the power key too
+            pressed = None;
+            keys::swallow();
+            idle = 0;
+        }
         match pressed.or_else(|| remote.take().map(keys::Event::Key)) {
             Some(keys::Event::Power) => shutdown(&mut app),
             Some(keys::Event::Key(k)) => {
@@ -225,7 +237,7 @@ extern "C" fn main() -> ! {
                 let before = app.s.brightness;
                 dirty |= app.key(k);
                 if app.s.brightness != before {
-                    apply_backlight(&app.s);
+                    apply_backlight(&app);
                 }
             }
             None => {}
@@ -236,7 +248,7 @@ extern "C" fn main() -> ! {
         was_menu = app.in_menu();
         let mut mask_elapsed = elapsed;
         if let Some(cmd) = app.take_command() {
-            if app.s.quiet_switch {
+            if app.s.quiet_switch || app.silent() {
                 apply_sound(&mut sound, Sound::Mask, 0); // the chip beeps on every mode command
                 tail = MASK_TAIL_TICKS;
                 masked_for = 0;
@@ -292,6 +304,17 @@ extern "C" fn main() -> ! {
             status |= !app.in_game() && (next.charging != inp.charging
                 || battery_percent(next.battery_mv) != battery_percent(inp.battery_mv));
             inp = next;
+            if app.battery_empty(&inp) {
+                if app.wake() {
+                    lcd::init();
+                }
+                lcd::fill(0);
+                early::print(EMPTY.as_bytes(), &[]);
+                apply_backlight(&app);
+                buzzer::off();
+                delay_ms(3000);
+                shutdown(&mut app);
+            }
         }
         let off_min = app.s.auto_off_minutes();
         if off_min != 0 && idle >= off_min * 60 * 100 {
@@ -300,7 +323,21 @@ extern "C" fn main() -> ! {
         let (all, bar) = app.log_changed();
         dirty |= all;
         status |= bar;
-        if dirty {
+        if app.silent() != dark {
+            dark = app.silent();
+            if dark {
+                apply_backlight(&app);
+                lcd::sleep();
+            } else {
+                lcd::init();
+                redraw_rows(&app, &inp, (0, ui::H));
+                apply_backlight(&app);
+            }
+        } else if dark {
+            if app.animating() {
+                app.step_anim();
+            }
+        } else if dirty {
             redraw_rows(&app, &inp, (0, ui::H));
         } else {
             if status {
@@ -335,6 +372,10 @@ extern "C" fn main() -> ! {
                 settings_flash::save(&app.s.to_bytes());
                 link.set(false);
                 apply_sound(&mut sound, Sound::Mask, 0);
+                if app.wake() {
+                    lcd::init();
+                }
+                apply_backlight(&app);
                 wire.update();
             }
             Some(Ask::State) => {}
@@ -342,9 +383,10 @@ extern "C" fn main() -> ! {
             Some(Ask::Mode(m)) => app.select(m),
             Some(Ask::Settings(s)) => {
                 app.set_settings(s);
-                apply_backlight(&app.s);
+                apply_backlight(&app);
                 save = true;
             }
+            Some(Ask::Silent(on)) => app.set_silent(on),
         }
         told = false;
         redraw = !matches!(ask, Some(Ask::State));

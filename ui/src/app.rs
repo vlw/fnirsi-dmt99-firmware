@@ -231,6 +231,11 @@ fn difference((m, d, u): (i32, i32, u8), (base, div, unit): (i32, i32, u8)) -> (
     (rounded as i32, precision, out)
 }
 
+/// Shorted probes in continuity: the chip shows a small number of volts.
+fn shorted(r: Reading) -> bool {
+    r.number().is_some_and(|(m, d)| m.abs() * 1000 < 50 * d)
+}
+
 struct Value {
     text: Txt<16>,
     layout: Option<Digits>,
@@ -253,6 +258,8 @@ pub struct App {
     hold: bool,
     /// REL reference: (mantissa, divisor, unit)
     rel: Option<(i32, i32, u8)>,
+    /// `ac_dc` of the REL reference
+    rel_ac: u8,
     command: Option<[u8; 10]>,
     /// highlight slide in the mode strip: steps left and the slot it starts from
     anim: u8,
@@ -287,7 +294,21 @@ pub struct App {
     wipe: bool,
     /// the cable is in: only modes for parts without power measure
     cable: bool,
+    /// quiet mode, see `set_silent`; never saved
+    silent: bool,
+    /// the chip has just confirmed a mode: its next reading is made up, 0 °C in a room of 20
+    settling: bool,
+    /// 10 ms ticks since the chip said anything, and whether the card says that it is silent
+    unheard: u32,
+    lost: bool,
+    /// empty battery measurements in a row
+    empty: u8,
 }
+
+/// 10 ms ticks without a word from the measurement chip after which its last reading is taken off the screen.
+const LOST: u32 = 300;
+/// Empty battery measurements in a row, one every 2 s, after which the meter switches off.
+const EMPTY: u8 = 5;
 
 /// 10 ms ticks after which a reading is too old to be recorded: the chip sends five a second.
 const STALE: u32 = 100;
@@ -350,6 +371,12 @@ impl App {
             shown_second: None,
             wipe: false,
             cable: false,
+            rel_ac: 0,
+            silent: false,
+            settling: false,
+            unheard: 0,
+            lost: false,
+            empty: 0,
         }
     }
 
@@ -364,7 +391,17 @@ impl App {
 
     /// Advance time to `t` (10 ms ticks); returns true if the screen must be redrawn.
     pub fn tick(&mut self, t: u32) -> bool {
+        // a long pass of the main loop, erasing the recordings, is not the chip's silence
+        self.unheard = self.unheard.saturating_add(t.wrapping_sub(self.now).min(20));
         self.now = t;
+        let lost = !self.lost && self.unheard >= LOST;
+        if lost {
+            self.lost = true;
+            self.live = None;
+            if !self.hold {
+                self.reading = None;
+            }
+        }
         let fresh = t.wrapping_sub(self.live_at) < STALE;
         let r = self.live.filter(|r| fresh && (!r.is_blank() || self.mode() == Mode::Ncv));
         self.log.sample(t, self.mode(), r.as_ref());
@@ -373,7 +410,7 @@ impl App {
             _ => false,
         };
         self.collect_result();
-        dirty
+        dirty || lost && self.screen == Screen::Measure
     }
 
     /// The cable was plugged in or pulled out; returns true if the screen must be redrawn.
@@ -386,6 +423,7 @@ impl App {
         self.cable = on;
         self.close();
         if on {
+            self.silent = false; // the screen warns about the probes
             self.log.stop();
         } else if was_paused {
             self.set_mode(self.mode()); // start over, as the stock firmware does
@@ -418,8 +456,35 @@ impl App {
         self.s = Settings { mode: self.s.mode, log_step, ..s };
     }
 
+    /// Quiet mode: the screen is off and nothing sounds, the PC shows the readings. A key of the meter, the cable or an empty
+    /// battery ends it. Not while the cable pauses the mode: that warning has to stay on screen.
+    pub fn set_silent(&mut self, on: bool) {
+        if on {
+            self.close();
+            self.anim = 0;
+        }
+        self.silent = on && !self.paused();
+    }
+
+    pub fn silent(&self) -> bool {
+        self.silent
+    }
+
+    /// Bring the screen back; false if it is on.
+    pub fn wake(&mut self) -> bool {
+        core::mem::take(&mut self.silent)
+    }
+
+    /// For every measurement of the battery, one in 2 s: is it time to switch off? As the stock firmware, below 1 %.
+    /// Readings that no battery gives are a fault of the measurement.
+    pub fn battery_empty(&mut self, inp: &Inputs) -> bool {
+        let empty = !inp.charging && inp.battery_mv > 2500 && battery_percent(inp.battery_mv) == 0;
+        self.empty = if empty { self.empty.saturating_add(1) } else { 0 };
+        self.empty >= EMPTY
+    }
+
     /// What is on screen, for the PC: screen, its selected row, dialog (1 about, 2 a question with "no" selected, 3 with
-    /// "yes"), mode, flags (hold, REL, recording, cable), the settings.
+    /// "yes"), mode, flags (hold, REL, recording, cable, quiet mode), the settings.
     pub fn state(&self) -> [u8; 13] {
         let row = match self.screen {
             Screen::Measure => 0,
@@ -429,7 +494,7 @@ impl App {
             Screen::Log => self.log_sel,
         };
         let dialog = if self.about { 1 } else { self.confirm.map_or(0, |b| 2 + b) };
-        let flags = self.hold as u8 | (self.rel.is_some() as u8) << 1 | (self.log.recording() as u8) << 2 | (self.cable as u8) << 3;
+        let flags = self.hold as u8 | (self.rel.is_some() as u8) << 1 | (self.log.recording() as u8) << 2 | (self.cable as u8) << 3 | (self.silent as u8) << 4;
         let mut b = [0; 13];
         b[..5].copy_from_slice(&[self.screen as u8, row, dialog, self.mode() as u8, flags]);
         b[5..].copy_from_slice(&self.s.to_bytes());
@@ -487,6 +552,10 @@ impl App {
 
     /// Buzzer state for own NCV / continuity sounds at time `t10` (10 ms ticks).
     pub fn sound(&self, t10: u32) -> Sound {
+        if self.silent {
+            // held only while the chip beeps: the buzzer draws current all that time
+            return if self.chip_beeps() { Sound::Mask } else { Sound::Free };
+        }
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.sound(t10);
         }
@@ -509,9 +578,7 @@ impl App {
                 }
             }
             Mode::Diode if self.s.own_continuity => {
-                // shorted probes: the chip shows a small number of volts
-                let short = r.and_then(|r| r.number()).is_some_and(|(m, d)| m.abs() * 1000 < 50 * d);
-                if short {
+                if r.is_some_and(shorted) {
                     Sound::Tone { hz: 2700 }
                 } else {
                     Sound::Mask
@@ -519,6 +586,16 @@ impl App {
             }
             _ => Sound::Free,
         }
+    }
+
+    /// The chip beeps by itself: a field, a live wire, shorted probes.
+    fn chip_beeps(&self) -> bool {
+        self.live.is_some_and(|r| match self.mode() {
+            Mode::Ncv => r.symbols.contains(&16),
+            Mode::Live => r.symbols[0] != 14 && !r.is_blank(),
+            Mode::Diode => shorted(r),
+            _ => false,
+        })
     }
 
     pub fn animating(&self) -> bool {
@@ -537,9 +614,12 @@ impl App {
 
     /// A frame from the measurement chip; returns true if the screen must be redrawn.
     pub fn on_frame(&mut self, f: Frame) -> bool {
+        self.unheard = 0;
+        self.lost = false;
         match f {
             Frame::Event(id) if self.awaiting == Some(id) => {
                 self.awaiting = None;
+                self.settling = true;
                 false
             }
             // other events while a command is pending are the chip's own start-up chatter
@@ -552,6 +632,7 @@ impl App {
                     self.hold = false;
                     self.anim = 0;
                     self.rel = None;
+                    self.settling = true;
                     self.screen == Screen::Measure
                 }
                 _ => false,
@@ -571,6 +652,7 @@ impl App {
                 false
             }
             Frame::Display(_) if self.paused() => false,
+            Frame::Display(_) if core::mem::take(&mut self.settling) => false,
             Frame::Display(r) => {
                 self.live = Some(r);
                 self.live_at = self.now;
@@ -583,7 +665,7 @@ impl App {
                     return false;
                 }
                 if let Some((_, _, unit)) = self.rel {
-                    if r.number().is_some() && scale(unit).0 != scale(r.unit).0 {
+                    if r.number().is_some() && (scale(unit).0 != scale(r.unit).0 || r.ac_dc != self.rel_ac) {
                         self.rel = None;
                     }
                 }
@@ -712,6 +794,7 @@ impl App {
         self.live = None;
         self.rel = None;
         self.hold = false;
+        self.settling = false;
         self.command = Some(m.command());
         self.awaiting = Some(m as u8);
         self.retries = 0;
@@ -781,6 +864,8 @@ impl App {
                 self.set_mode(GROUP_DOWN[i]);
             }
             Key::Ok => self.set_mode(Mode::Auto),
+            // an old "no field" next to a live wire is dangerous, and an empty card is not worth holding
+            Key::Up if !self.hold && (matches!(m, Mode::Ncv | Mode::Live) || self.reading.is_none()) => return false,
             Key::Up => {
                 self.hold = !self.hold;
                 if let (false, Some(r)) = (self.hold, self.live) {
@@ -788,6 +873,7 @@ impl App {
                 }
             }
             Key::UpLong => {
+                self.rel_ac = self.reading.map_or(0, |r| r.ac_dc);
                 self.rel = match (self.rel, self.reading.and_then(|r| r.number().map(|(m, d)| (m, d, r.unit)))) {
                     (None, Some(v)) => Some(v),
                     _ => None,
@@ -1023,6 +1109,11 @@ impl App {
             chip(c, "REL", TERTIARY_CONT, ON_TERTIARY_CONT);
         }
         match (mode, self.reading) {
+            (_, None) if self.lost => {
+                let en = self.s.english;
+                c.text_mid(&BODY, W / 2, CARD_CY - 8, tr(en, "Измеритель молчит", "No measurements"), RED);
+                c.text_mid(&SMALL, W / 2, CARD_CY + 24, tr(en, "Выключите и включите прибор", "Switch the meter off and on"), ON_SURFACE_VAR);
+            }
             (_, None) => {} // waiting for the chip to confirm the mode: the card stays empty
             (Mode::Ncv, Some(r)) => {
                 let level = r.symbols.iter().filter(|&&s| s == 16).count() as i32;
@@ -1071,7 +1162,7 @@ impl App {
                 let raw = (m, d, r.unit);
                 let (mut m, d, u) = self.rel.map_or(raw, |base| difference(raw, base));
                 if u == 21 && self.s.fahrenheit {
-                    m = m * 9 / 5 + if self.rel.is_some() { 0 } else { 32 * d };
+                    m = (m * 9 + 2 * m.signum()) / 5 + if self.rel.is_some() { 0 } else { 32 * d };
                     unit = "°F";
                 } else if u != r.unit {
                     unit = Reading { unit: u, ..*r }.unit_str();
@@ -1441,6 +1532,114 @@ fn switch(c: &mut Canvas, x: i32, y: i32, on: bool) {
 mod tests {
     use super::*;
 
+    /// The chip confirms the mode and sends its first reading, which counts for nothing.
+    fn confirm(a: &mut App) {
+        a.on_frame(Frame::Event(a.mode() as u8));
+        assert!(!a.on_frame(Frame::Display(Reading { symbols: [17, 0, 0, 0], decimal_after: 1, unit: 6, ..Reading::default() })));
+        assert_eq!((a.reading, a.live), (None, None));
+    }
+
+    #[test]
+    fn silent_chip_leaves_no_old_reading() {
+        let r = Frame::Display(Reading { symbols: [0, 9, 9, 7], decimal_after: 1, unit: 6, ac_dc: 2, ..Reading::default() });
+        let mut a = App::new(Settings { mode: 1, ..Settings::default() });
+        let mut t = 1000;
+        let mut wait = |a: &mut App, ticks: u32| (0..ticks).filter(|_| { t += 1; a.tick(t) }).count();
+        assert_eq!(wait(&mut a, 1000), 1); // it never answered: said once
+        assert!(a.lost);
+        confirm(&mut a);
+        assert!(!a.lost && a.on_frame(r));
+        assert_eq!(wait(&mut a, 299), 0);
+        assert!(a.reading.is_some());
+        assert_eq!(wait(&mut a, 2), 1);
+        assert_eq!((a.reading, a.live, a.lost), (None, None, true));
+        assert!(!a.key(Key::Up) && !a.hold); // nothing to hold
+        assert!(a.on_frame(r)); // and it is back at once
+        a.key(Key::Up);
+        wait(&mut a, 1000);
+        assert!(a.hold && a.reading.is_some() && a.live.is_none()); // what was asked to stay stays
+        // five seconds of erasing are one pass of the main loop
+        a.on_frame(r);
+        a.tick(a.now + 500);
+        assert!(!a.lost);
+    }
+
+    #[test]
+    fn no_hold_where_it_would_hide_a_live_wire() {
+        for m in [Mode::Ncv, Mode::Live] {
+            let mut a = App::new(Settings::default());
+            a.select(m);
+            confirm(&mut a);
+            a.on_frame(Frame::Display(Reading { symbols: [14, 14, 14, 14], ..Reading::default() }));
+            assert!(!a.key(Key::Up));
+            let field = Reading { symbols: [16, 16, 16, 16], ..Reading::default() };
+            assert!(a.on_frame(Frame::Display(field)));
+            assert_eq!((a.hold, a.reading), (false, Some(field)));
+        }
+    }
+
+    #[test]
+    fn relative_ends_between_dc_and_ac() {
+        let mut a = App::new(Settings::default());
+        confirm(&mut a);
+        let dc = Reading { symbols: [1, 2, 0, 0], decimal_after: 2, unit: 6, ac_dc: 2, ..Reading::default() };
+        a.on_frame(Frame::Display(dc));
+        a.key(Key::UpLong);
+        a.on_frame(Frame::Display(Reading { symbols: [1, 2, 0, 5], ..dc }));
+        assert!(a.rel.is_some());
+        a.on_frame(Frame::Display(Reading { symbols: [10, 11, 12, 13], decimal_after: 0, unit: 1, ac_dc: 255, ..dc })); // probes off
+        assert!(a.rel.is_some());
+        let mains = Reading { symbols: [2, 3, 0, 0], decimal_after: 3, ac_dc: 1, ..dc };
+        a.on_frame(Frame::Display(mains));
+        assert_eq!((a.rel, a.prepare_value(&mains).text.as_str()), (None, "230.0"));
+    }
+
+    #[test]
+    fn fahrenheit_is_rounded() {
+        let a = App::new(Settings { fahrenheit: true, ..Settings::default() });
+        for c in -40..=999i32 {
+            let n = c.unsigned_abs();
+            let digit = |k: u32| (n / k % 10) as u8;
+            let r = Reading { symbols: [17, digit(100), digit(10), digit(1)], negative: c < 0, unit: 21, ..Reading::default() };
+            let v = a.prepare_value(&r);
+            let f: i32 = v.text.as_str().parse().unwrap();
+            let f = if v.layout.unwrap().negative { -f } else { f };
+            assert!((f as f64 - (c as f64 * 1.8 + 32.0)).abs() <= 0.5, "{c} C -> {f} F");
+        }
+    }
+
+    #[test]
+    fn quiet_mode() {
+        let mut a = App::new(Settings { own_ncv: true, ..Settings::default() });
+        a.key(Key::Back);
+        a.set_silent(true);
+        assert_eq!((a.silent(), a.state()[0], a.state()[4]), (true, 0, 16)); // back to the reading
+        a.select(Mode::Ncv);
+        confirm(&mut a);
+        assert_eq!(a.sound(0), Sound::Free);
+        a.on_frame(Frame::Display(Reading { symbols: [16, 17, 17, 17], ..Reading::default() }));
+        assert_eq!(a.sound(0), Sound::Mask); // the chip beeps now
+        assert!(a.wake() && !a.wake() && !a.silent());
+        a.set_silent(true);
+        a.set_cable(true);
+        assert!(!a.silent());
+        a.set_silent(true);
+        assert!(a.silent()); // a mode that works with the cable in
+        let mut a = App::new(Settings::default());
+        a.set_cable(true);
+        a.set_silent(true);
+        assert!(!a.silent()); // the warning stays
+    }
+
+    #[test]
+    fn empty_battery() {
+        let mut a = App::new(Settings::default());
+        let mut n = |mv, charging, times: u32| (0..times).any(|_| a.battery_empty(&Inputs { battery_mv: mv, charging }));
+        assert!(!n(3410, false, 100) && !n(3390, true, 100) && !n(0, false, 100));
+        assert!(!n(3405, false, 4) && !n(3500, false, 1) && !n(3300, false, 4)); // a dip under load
+        assert!(n(3300, false, 1));
+    }
+
     #[test]
     fn resends_mode_until_chip_confirms() {
         use crate::meter::Reading;
@@ -1456,6 +1655,7 @@ mod tests {
         assert_eq!(a.mode(), Mode::Ohm);
         assert_eq!(a.take_command(), Some(Mode::Ohm.command())); // resent
         a.on_frame(Frame::Event(Mode::Ohm as u8));
+        assert!(!a.on_frame(auto)); // the first one after the change is made up
         assert!(a.on_frame(auto)); // confirmed: readings are shown again
     }
 
@@ -1463,7 +1663,7 @@ mod tests {
     fn keeps_last_value_while_chip_changes_range() {
         use crate::meter::Reading;
         let mut a = App::new(Settings { mode: 1, ..Settings::default() });
-        a.on_frame(Frame::Event(a.mode() as u8));
+        confirm(&mut a);
         let v = Reading { symbols: [0, 9, 9, 7], decimal_after: 1, unit: 6, ..Reading::default() };
         assert!(a.on_frame(Frame::Display(v)));
         let blank = Reading { symbols: [17; 4], ..Reading::default() };
@@ -1485,7 +1685,7 @@ mod tests {
     #[test]
     fn fahrenheit_relative_zero_and_quantity_change() {
         let mut a = App::new(Settings { fahrenheit: true, ..Settings::default() });
-        a.on_frame(Frame::Event(a.mode() as u8));
+        confirm(&mut a);
         let r = Reading { symbols: [0, 2, 0, 0], decimal_after: 3, unit: 21, ..Reading::default() };
         a.on_frame(Frame::Display(r));
         assert_eq!(a.prepare_value(&r).text.as_str(), "68.0");
@@ -1499,13 +1699,10 @@ mod tests {
 
     #[test]
     fn hold_freezes_only_the_display() {
-        let mut a = App::new(Settings { own_ncv: true, own_continuity: true, ..Settings::default() });
-        for (mode, off, on, hz) in [
-            (Mode::Ncv, [17; 4], [16; 4], 4000),
-            (Mode::Diode, [17, 0, 14, 17], [0, 0, 0, 3], 2700),
-        ] {
+        let mut a = App::new(Settings { own_continuity: true, ..Settings::default() });
+        for (mode, off, on, hz) in [(Mode::Diode, [17, 0, 14, 17], [0, 0, 0, 3], 2700)] {
             a.set_mode(mode);
-            a.on_frame(Frame::Event(mode as u8));
+            confirm(&mut a);
             let r = Reading { symbols: off, decimal_after: 1, ..Reading::default() };
             let active = Reading { symbols: on, ..r };
             a.on_frame(Frame::Display(r));
@@ -1539,7 +1736,7 @@ mod tests {
         };
         a.set_mode(Mode::DcV);
         a.set_mode(Mode::Ohm);
-        a.on_frame(Frame::Event(a.mode() as u8));
+        confirm(&mut a);
         paint(&a, &inp, (0, 240), &mut pixels);
         for (symbols, decimal_after) in [([9, 9, 9, 0], 1), ([1, 0, 0, 1], 2), ([17, 0, 14, 17], 0)] {
             assert!(a.on_frame(Frame::Display(Reading { symbols, decimal_after, unit: 11, ..Reading::default() })));
@@ -1559,12 +1756,12 @@ mod tests {
         let mut a = App::new(Settings { own_ncv: true, own_continuity: true, ..Settings::default() });
         assert_eq!(a.sound(0), Sound::Free); // AUTO: the chip's own sounds
         a.set_mode(Mode::Ncv);
-        a.on_frame(Frame::Event(Mode::Ncv as u8));
+        confirm(&mut a);
         assert_eq!(a.sound(0), Sound::Mask); // no field
         a.on_frame(Frame::Display(Reading { symbols: [16, 16, 16, 16], ..Reading::default() }));
         assert_eq!(a.sound(7), Sound::Tone { hz: 4000 }); // full scale: continuous
         a.set_mode(Mode::Diode);
-        a.on_frame(Frame::Event(Mode::Diode as u8));
+        confirm(&mut a);
         a.on_frame(Frame::Display(Reading { symbols: [0, 0, 0, 3], decimal_after: 1, unit: 6, ..Reading::default() }));
         assert_eq!(a.sound(0), Sound::Tone { hz: 2700 }); // 0.003 V: shorted
         a.on_frame(Frame::Display(Reading { symbols: [17, 0, 14, 17], decimal_after: 2, unit: 6, ..Reading::default() }));
@@ -1578,7 +1775,7 @@ mod tests {
         let volt = |n| Frame::Display(Reading { symbols: [1, 2, 3, n], decimal_after: 2, unit: 6, ..Reading::default() });
         let mut a = App::new(Settings { mode: 1, own_continuity: true, ..Settings::default() });
         a.take_command();
-        a.on_frame(Frame::Event(Mode::DcV as u8));
+        confirm(&mut a);
         assert!(a.on_frame(volt(1)));
         a.key(Key::Back); // in the menu when the cable goes in
         assert!(a.set_cable(true));
@@ -1593,7 +1790,7 @@ mod tests {
         assert!(a.set_cable(false));
         assert_eq!(a.reading, None);
         assert_eq!(a.take_command(), Some(Mode::DcV.command())); // same mode again
-        a.on_frame(Frame::Event(Mode::DcV as u8));
+        confirm(&mut a);
         assert!(a.on_frame(volt(3)));
     }
 
@@ -1606,7 +1803,7 @@ mod tests {
         for k in [Key::Down, Key::Down, Key::Down, Key::Right, Key::Right, Key::Right, Key::Right, Key::Down] {
             assert!(a.key(k) && !a.paused());
             assert_eq!(a.take_command(), Some(a.mode().command()));
-            a.on_frame(Frame::Event(a.mode() as u8));
+            confirm(&mut a);
             seen.push(a.mode());
         }
         assert_eq!(seen, [Mode::Temp, Mode::Ncv, Mode::Temp, Mode::Ohm, Mode::Cap, Mode::Diode, Mode::Ohm, Mode::Temp]);
@@ -1645,7 +1842,7 @@ mod tests {
         let mut m = Mem(std::vec![!0; 64 * 10]);
         let mut a = App::new(Settings { mode: 1, ..Settings::default() });
         a.log.attach(&m);
-        a.on_frame(Frame::Event(Mode::DcV as u8));
+        confirm(&mut a);
         for k in [Key::Back, Key::Ok, Key::Down, Key::Left, Key::Up] {
             assert!(a.key(k)); // menu, "Запись", interval: one back is 0.2 s
         }
@@ -1655,6 +1852,7 @@ mod tests {
         assert!(a.log.recording() && a.screen == Screen::Measure);
         let v = Reading { symbols: [1, 2, 3, 4], decimal_after: 2, unit: 6, ..Reading::default() };
         a.tick(501); // nothing received yet
+        a.on_frame(Frame::Display(Reading { symbols: [1, 1, 1, 1], ..v }));
         a.key(Key::Up); // HOLD freezes the screen, not the recording
         a.on_frame(Frame::Display(v));
         for t in [520, 540, 599, 700] {

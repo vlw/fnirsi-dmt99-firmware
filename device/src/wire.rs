@@ -9,12 +9,14 @@
 //!   K number key    -> the state after pressing a key; a repeated number is the same press asked about again, until an S
 //!   M mode          -> the state after choosing a mode
 //!   V settings(8)   -> the state after replacing the settings
-//!                      an empty answer to K, M, V: there is no such key, mode or setting
+//!   Q on(1)         -> the state after switching quiet mode: 1 the screen is off and nothing sounds, 0 as usual
+//!                      an empty answer to K, M, V, Q: there is no such key, mode or setting
+//! Any of them keeps the meter from switching off by itself.
 //! Unasked, after every message of the measurement chip: R mode, the bytes of the message as they came. FF bytes go ahead
 //! of it: the module's receiver sleeps in between, the first edge starts it, and it may miss a few of them.
 //! Nobody asks for ten seconds during an update: the meter forgets it and starts afresh.
 use crate::early::{self, BEGUN, MAX_IMAGE, READY, STAGE, STAGE_STATE};
-use crate::hw::{flash, lcd, log_flash, meter_uart, module_uart, rd, timer};
+use crate::hw::{flash, lcd, log_flash, meter_uart, module_uart, rd, timer, watchdog};
 use crate::link::crc_step;
 use ui::app::{Key, Settings, KEYS};
 use ui::meter::Mode;
@@ -26,6 +28,7 @@ pub enum Ask {
     Key(Key),
     Mode(Mode),
     Settings(Settings),
+    Silent(bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,6 +64,8 @@ pub struct Wire {
     /// the command to answer with the state, the number of the last key
     asked: u8,
     press: Option<u8>,
+    /// something was asked since the last `talked`
+    talked: bool,
 }
 
 fn word(b: &[u8]) -> u32 {
@@ -82,7 +87,7 @@ fn answer(cmd: u8, data: &[u8]) {
 
 impl Wire {
     pub const fn new() -> Self {
-        Wire { buf: [0; HEAD + 255 + 4], n: 0, at: 0, heard: [0; 1 + 32], count: 0, fresh: false, tail: 0, asked: 0, press: None }
+        Wire { buf: [0; HEAD + 255 + 4], n: 0, at: 0, heard: [0; 1 + 32], count: 0, fresh: false, tail: 0, asked: 0, press: None, talked: false }
     }
 
     /// A byte from the measurement chip.
@@ -110,7 +115,7 @@ impl Wire {
     /// Hand a finished request to `f`: command, data. The rest of a damaged one is forgotten after 30 ms of silence, or it
     /// would swallow the next, and the next, as they are all alike.
     fn requests(&mut self, mut f: impl FnMut(u8, &[u8])) {
-        let Wire { buf, n, at, .. } = self;
+        let Wire { buf, n, at, talked, .. } = self;
         let now = timer::now();
         if now.wrapping_sub(*at) >= 3 {
             *n = 0;
@@ -126,10 +131,16 @@ impl Wire {
             if *n >= HEAD && *n == len + 4 {
                 *n = 0;
                 if crc(&buf[1..len]) == word(&buf[len..len + 4]) {
+                    *talked = true;
                     f(buf[1], &buf[HEAD..len]);
                 }
             }
         });
+    }
+
+    /// Has the module asked anything since the last call?
+    pub fn talked(&mut self) -> bool {
+        core::mem::take(&mut self.talked)
     }
 
     pub fn state(&mut self, state: [u8; 13], battery_mv: u32) {
@@ -156,7 +167,7 @@ impl Wire {
                 answer(cmd, &[s as u8]);
             }
             // one at a time: the module repeats what stays without an answer
-            b'S' | b'K' | b'M' | b'V' if ask.is_none() => {
+            b'S' | b'K' | b'M' | b'V' | b'Q' if ask.is_none() => {
                 asked = cmd;
                 ask = match (cmd, d) {
                     (b'S', _) => {
@@ -169,6 +180,7 @@ impl Wire {
                         KEYS.get(k as usize).map(|k| Ask::Key(*k))
                     }
                     (b'M', &[id]) => Mode::from_id(id).map(Ask::Mode),
+                    (b'Q', &[on @ 0..=1]) => Some(Ask::Silent(on == 1)),
                     (b'V', _) => d.try_into().ok().and_then(Settings::from_bytes).map(Ask::Settings),
                     _ => None,
                 };
@@ -188,7 +200,9 @@ impl Wire {
         early::print(UPDATING.as_bytes(), &[]);
         let size = rd(STAGE_STATE + 4);
         let (mut got, mut heard, mut done) = (0, timer::now(), false);
+        let mut page = [flash::BLANK; (flash::PAGE / 4) as usize];
         while !done && timer::now().wrapping_sub(heard) < SILENCE_TICKS {
+            watchdog::feed();
             self.requests(|cmd, d| {
                 heard = timer::now();
                 match cmd {
@@ -198,7 +212,18 @@ impl Wire {
                         let (at, data) = (word(&d[..4]), &d[4..]);
                         let mut s = Status::Ok;
                         if at == got && data.len() as u32 <= size - got {
-                            if store(STAGE + at, data) { got += data.len() as u32 } else { s = Status::Flash }
+                            for w in data.chunks_exact(4) {
+                                page[(got % flash::PAGE / 4) as usize] = word(w);
+                                got += 4;
+                                if got % flash::PAGE == 0 || got == size {
+                                    let to = STAGE + (got - 1) / flash::PAGE * flash::PAGE;
+                                    // half-words, the slow way, only if the page does not hold
+                                    if ![true, false].into_iter().any(|fast| flash::write_page(to, |i| page[i as usize / 4 % page.len()], fast)) {
+                                        s = Status::Flash;
+                                    }
+                                    page = [flash::BLANK; (flash::PAGE / 4) as usize];
+                                }
+                            }
                         }
                         let mut a = [s as u8; 5];
                         a[1..].copy_from_slice(&got.to_le_bytes());
@@ -228,17 +253,4 @@ fn note(i: u32, w: u32) {
         flash::program(STAGE_STATE + 4 * i, w as u16);
         flash::program(STAGE_STATE + 4 * i + 2, (w >> 16) as u16);
     });
-}
-
-fn store(at: u32, data: &[u8]) -> bool {
-    flash::unlocked(|| {
-        for (i, h) in data.chunks_exact(2).enumerate() {
-            let a = at + 2 * i as u32;
-            if a % 0x1000 == 0 {
-                flash::erase_sector(a);
-            }
-            flash::program(a, h[0] as u16 | (h[1] as u16) << 8);
-        }
-    });
-    data.chunks_exact(4).enumerate().all(|(i, w)| rd(at + 4 * i as u32) == word(w))
 }

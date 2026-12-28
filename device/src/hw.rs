@@ -51,11 +51,12 @@ fn pin_mode(port: u32, pin: u32, mode: u32) {
 }
 
 #[link_section = ".text.early.code"]
-/// Busy-wait in milliseconds, the same SysTick sequence as the stock firmware (HCLK/8 = 18 MHz).
+/// Busy-wait in milliseconds, the same SysTick sequence as the stock firmware (HCLK/8 = 18 MHz). Feeds the watchdog.
 pub fn delay_ms(ms: u32) {
     if ms == 0 {
         return;
     }
+    watchdog::feed();
     modify(STK + 0x04, 1, 0);
     wr(STK + 0x10, 18_000 * ms);
     wr(STK + 0x14, 0);
@@ -124,10 +125,40 @@ pub mod power {
         super::backlight::set(100);
         wr(GPIOC + BCR, 1 << 1);
         // Still running means USB power: wait for the power key, then restart.
-        while rd(GPIOC + INDR) & (1 << 2) == 0 {}
-        delay_ms(50);
-        while rd(GPIOC + INDR) & (1 << 2) != 0 {}
+        while rd(GPIOC + INDR) & (1 << 2) == 0 {
+            delay_ms(50);
+        }
+        while rd(GPIOC + INDR) & (1 << 2) != 0 {
+            delay_ms(50);
+        }
         super::clock::reset()
+    }
+}
+
+pub mod watchdog {
+    //! The independent watchdog. The power key and the power latch are software, so a firmware that hangs shows an old
+    //! reading and cannot be switched off. The reset lets go of the latch: on the battery the meter goes off, on the cable
+    //! it starts afresh. Once started, only a reset stops it.
+    use super::*;
+
+    const IWDG: u32 = 0x4000_3000;
+
+    /// 8 s by its own oscillator of 40 kHz, which may be anything from 25 to 60 kHz: 5 to 13 s.
+    pub fn start() {
+        wr(IWDG, 0xCCCC);
+        wr(IWDG, 0x5555); // the next two may be written
+        wr(IWDG + 0x04, 6); // clock / 256
+        wr(IWDG + 0x08, 1250);
+        let mut n = 0;
+        while rd(IWDG + 0x0C) & 3 != 0 && n < 1_000_000 {
+            n += 1; // they take a few periods of the slow oscillator
+        }
+        feed();
+    }
+
+    #[inline(always)]
+    pub fn feed() {
+        wr(IWDG, 0xAAAA);
     }
 }
 
@@ -283,6 +314,16 @@ pub mod keys {
     #[link_section = ".text.early.code"]
     pub fn power_down() -> bool {
         rd(GPIOC + INDR) & (1 << POWER_PIN) == 0
+    }
+
+    /// Forget the keys that are down now until they are released.
+    pub fn swallow() {
+        // SAFETY: called only from the main loop.
+        for h in unsafe { &mut *core::ptr::addr_of_mut!(HELD) } {
+            if *h > 0 {
+                *h = u16::MAX;
+            }
+        }
     }
 
     /// Call every 10 ms. Arrows auto-repeat; OK is a short press, holding OK is Back.
@@ -495,6 +536,8 @@ pub mod flash {
     const CTLR: u32 = FLASH + 0x10;
     const ADDR: u32 = FLASH + 0x14;
     const MODEKEYR: u32 = FLASH + 0x24;
+    /// bytes in a page of fast erasing and programming
+    pub const PAGE: u32 = 0x100;
     /// what an erased word reads as
     pub const BLANK: u32 = 0xE339_E339;
 
@@ -543,6 +586,51 @@ pub mod flash {
         modify(CTLR, 2, 0);
     }
 
+    /// Program an erased page at once, with the sequence of the factory bootloader (its 0x220A). A half-word by `program`
+    /// takes 2.2 ms on this chip, as it rewrites the whole page every time.
+    #[inline(always)]
+    pub fn program_page(a: u32, word: impl Fn(u32) -> u32) {
+        wait();
+        wr(MODEKEYR, 0x4567_0123);
+        wr(MODEKEYR, 0xCDEF_89AB);
+        modify(CTLR, 0, 1 << 16); // FTPG
+        wait();
+        while rd(STATR) & 2 != 0 {}
+        let mut i = 0;
+        while i < PAGE {
+            unsafe { ((a + i) as *mut u32).write_volatile(word(i)) };
+            while rd(STATR) & 2 != 0 {}
+            i += 4;
+        }
+        modify(CTLR, 0, 1 << 21); // PGSTRT
+        wait();
+        modify(CTLR, 1 << 16, 0);
+        modify(CTLR, 0, 1 << 15); // fast lock
+    }
+
+    /// Make the page at `a` hold `word(offset)`; `fast` as above or by half-words. False if it reads differently then.
+    #[inline(always)]
+    pub fn write_page(a: u32, word: impl Fn(u32) -> u32, fast: bool) -> bool {
+        unlocked(|| {
+            erase_page(a);
+            if fast {
+                return program_page(a, &word);
+            }
+            let mut i = 0;
+            while i < PAGE {
+                program(a + i, word(i) as u16);
+                program(a + i + 2, (word(i) >> 16) as u16);
+                i += 4;
+            }
+        });
+        let (mut same, mut i) = (true, 0);
+        while i < PAGE {
+            same &= rd(a + i) == word(i);
+            i += 4;
+        }
+        same
+    }
+
     #[inline(always)]
     pub fn program(a: u32, v: u16) {
         wait();
@@ -554,11 +642,12 @@ pub mod flash {
 }
 
 pub mod log_flash {
-    //! Recordings: 220 KB of internal flash the stock firmware leaves erased, after its settings page.
+    //! Recordings: 216 KB of internal flash the stock firmware leaves erased, after its settings page.
     use super::*;
 
     pub const START: u32 = 0x0804_1000;
-    pub const END: u32 = 0x0807_8000;
+    /// What follows tells the start-up code of an unfinished update, so it is not for recordings.
+    pub const END: u32 = crate::early::STAGE_STATE;
     const SECTOR: u32 = 0x1000;
 
     pub struct Log;
@@ -589,6 +678,7 @@ pub mod log_flash {
                 flash::unlocked(|| flash::erase_sector(a));
             }
             timer::now(); // keeps counting through a long erase
+            watchdog::feed();
         }
     }
 }
@@ -735,6 +825,12 @@ pub mod lcd {
         word(0x36, false); // landscape 320x240, as stock
         word(0x60, true);
         fill(0);
+    }
+
+    /// Display off, panel asleep. `init` wakes it up.
+    pub fn sleep() {
+        cmd(0x28, &[]);
+        cmd(0x10, &[]);
     }
 
     #[link_section = ".text.early.code"]

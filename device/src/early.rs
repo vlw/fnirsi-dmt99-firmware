@@ -2,7 +2,7 @@
 //! as garbage without noticing, so the image carries a CRC32 of itself. Everything needed to check it
 //! and to say so on screen is linked into the first block (`.text.early`): no other code or constants
 //! may be used here, which also rules out slices indexing, formatting and array literals.
-use crate::hw::{backlight, buzzer, clock, delay_ms, flash, keys, lcd, power, rd};
+use crate::hw::{backlight, buzzer, clock, delay_ms, flash, keys, lcd, power, rd, watchdog};
 use crate::early_font::{LATIN, ROWS};
 use core::ptr::addr_of;
 
@@ -73,7 +73,8 @@ extern "C" fn boot_check() {
     buzzer::hold(); // the measurement chip beeps as it powers up: mask it before anything slow
     clock::init();
     power::hold();
-    if rd(STAGE_STATE) != flash::BLANK {
+    // firmware before 1.3.1-r6 kept recordings here too: only the mark itself means an update
+    if rd(STAGE_STATE) == BEGUN {
         finish_update(); // the power went while an update was being received or installed
     }
     if !image_ok() {
@@ -137,33 +138,23 @@ pub fn finish_update() -> ! {
 #[no_mangle]
 #[link_section = ".text.update_ram"]
 extern "C" fn install(size: u32) -> ! {
-    const PAGE: u32 = 0x100;
+    use flash::PAGE;
     let mut at = (size + PAGE - 1) & !(PAGE - 1);
     while at != 0 {
         at -= PAGE;
         let (from, to) = (STAGE + at, 0x0800_0000 + IMAGE + at);
         let mut tries = 3;
-        loop {
-            let mut same = true;
-            let mut i = 0;
-            while i < PAGE {
-                same &= at + i >= size || rd(from + i) == rd(to + i);
-                i += 4;
-            }
-            if same || tries == 0 {
-                break;
-            }
+        let word = |i| if at + i < size { rd(from + i) } else { flash::BLANK };
+        let mut same = true;
+        let mut i = 0;
+        while i < PAGE {
+            same &= rd(to + i) == word(i);
+            i += 4;
+        }
+        while !same && tries != 0 {
+            watchdog::feed();
+            same = flash::write_page(to, word, tries == 3);
             tries -= 1;
-            flash::unlocked(|| {
-                flash::erase_page(to);
-                let mut i = 0;
-                while i < PAGE && at + i < size {
-                    let w = rd(from + i);
-                    flash::program(to + i, w as u16);
-                    flash::program(to + i + 2, (w >> 16) as u16);
-                    i += 4;
-                }
-            });
         }
     }
     // recordings expect their flash blank; the state goes last
@@ -176,6 +167,7 @@ extern "C" fn install(size: u32) -> ! {
         if i < 0x1000 {
             flash::unlocked(|| flash::erase_sector(a));
         }
+        watchdog::feed();
         a += 0x1000;
     }
     // SAFETY: the start of the firmware, where the bootloader jumps too.
