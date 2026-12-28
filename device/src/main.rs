@@ -242,6 +242,7 @@ extern "C" fn main() -> ! {
         }
         let mut quiet = now.wrapping_sub(frame_at) >= 100;
         meter_uart::drain(|b| {
+            wire.hear(b);
             if let Some(f) = stream.feed(b) {
                 match f {
                     Frame::Display(r) => {
@@ -261,6 +262,7 @@ extern "C" fn main() -> ! {
                 }
             }
         });
+        wire.tell();
         link.no_reading(now, app.mode() as u8);
         if quiet {
             // the next frame is more than 0.1 s away: time to write flash

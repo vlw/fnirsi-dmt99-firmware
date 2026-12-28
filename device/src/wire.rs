@@ -5,6 +5,8 @@
 //!   B size(4)       -> status; 0: the meter stops measuring and takes an image
 //!   W offset(4) data -> status, bytes stored so far (4)
 //!   E               -> status; 0: the image is whole and gets installed now
+//! Unasked, after every message of the measurement chip: R mode, the bytes of the message as they came. FF bytes go ahead
+//! of it: the module's receiver sleeps in between, the first edge starts it, and it may miss a few of them.
 //! Nobody asks for ten seconds during an update: the meter forgets it and starts afresh.
 use crate::early::{self, BEGUN, MAX_IMAGE, READY, STAGE, STAGE_STATE};
 use crate::hw::{flash, lcd, log_flash, meter_uart, module_uart, rd, timer};
@@ -33,6 +35,13 @@ const HEAD: usize = 3;
 pub struct Wire {
     buf: [u8; HEAD + 255 + 4],
     n: usize,
+    /// when the last bytes of a request came
+    at: u32,
+    /// the chip's mode, then its bytes that have not gone to the module yet
+    heard: [u8; 1 + 32],
+    count: usize,
+    fresh: bool,
+    tail: u32,
 }
 
 fn word(b: &[u8]) -> u32 {
@@ -54,13 +63,41 @@ fn answer(cmd: u8, data: &[u8]) {
 
 impl Wire {
     pub const fn new() -> Self {
-        Wire { buf: [0; HEAD + 255 + 4], n: 0 }
+        Wire { buf: [0; HEAD + 255 + 4], n: 0, at: 0, heard: [0; 1 + 32], count: 0, fresh: false, tail: 0 }
     }
 
-    /// Hand a finished request to `f`: command, data.
+    /// A byte from the measurement chip.
+    pub fn hear(&mut self, b: u8) {
+        self.tail = self.tail << 8 | b as u32;
+        if matches!(self.tail >> 8, 0xAA55FD | 0x5AA5FD) {
+            self.heard[0] = b;
+        }
+        if self.count < self.heard.len() - 1 {
+            self.count += 1;
+            self.heard[self.count] = b;
+        }
+        self.fresh = true;
+    }
+
+    /// Once every 10 ms: a message goes to the module when it is over, that is, when nothing came since the last call.
+    pub fn tell(&mut self) {
+        if !core::mem::take(&mut self.fresh) && self.count > 0 {
+            module_uart::send(&[0xFF; 8]);
+            answer(b'R', &self.heard[..1 + self.count]);
+            self.count = 0;
+        }
+    }
+
+    /// Hand a finished request to `f`: command, data. The rest of a damaged one is forgotten after 30 ms of silence, or it
+    /// would swallow the next, and the next, as they are all alike.
     fn requests(&mut self, mut f: impl FnMut(u8, &[u8])) {
-        let Wire { buf, n } = self;
+        let Wire { buf, n, at, .. } = self;
+        let now = timer::now();
+        if now.wrapping_sub(*at) >= 3 {
+            *n = 0;
+        }
         module_uart::drain(|b| {
+            *at = now;
             if *n == 0 && b != 0xD9 {
                 return;
             }
@@ -86,6 +123,7 @@ impl Wire {
                 let s = if d.len() != 4 || size % 4 != 0 || !(0x1000..=MAX_IMAGE).contains(&size) { Status::Size } else { ready() };
                 begin = s == Status::Ok;
                 if begin {
+                    meter_uart::stop(); // writing the flash would garble it
                     note(0, BEGUN);
                     note(1, size);
                 }
@@ -98,7 +136,6 @@ impl Wire {
 
     /// Take the image, then install it or go back to the present firmware; either way it starts afresh.
     pub fn update(&mut self) -> ! {
-        meter_uart::stop();
         lcd::fill(0);
         early::print(UPDATING.as_bytes(), &[]);
         let size = rd(STAGE_STATE + 4);
