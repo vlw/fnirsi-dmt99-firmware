@@ -48,11 +48,22 @@ impl<'a> Iterator for Layout<'a> {
             let phases = self.font.phases.max(1) as i32;
             // nearest of `phases` shifts; rounding past the last one moves to the next whole pixel
             let steps = (self.pen * phases + 8) >> 4;
-            let (x, phase) = (steps.div_euclid(phases), steps.rem_euclid(phases));
+            let (x, phase) = match phases {
+                1 => (steps, 0),
+                2 => (steps >> 1, steps & 1),
+                _ => (steps.div_euclid(phases), steps.rem_euclid(phases)),
+            };
             self.pen += self.font.glyphs[i].adv as i32;
             self.prev = Some(i);
             return Some((&self.font.bitmaps[i * phases as usize + phase as usize], x));
         }
+    }
+}
+
+impl Layout<'_> {
+    #[inline]
+    pub fn width(&self) -> i32 {
+        (self.pen + 8) >> 4
     }
 }
 

@@ -9,7 +9,7 @@ mod timing;
 use hw::*;
 use ui::app::{App, Inputs, Settings, Sound};
 use ui::meter::Stream;
-use ui::app::{battery_percent, CAROUSEL_ROWS, READING_ROWS, STATUS_ROWS};
+use ui::app::{battery_percent, READING_ROWS, STATUS_ROWS};
 
 core::arch::global_asm!(
     r#"
@@ -76,8 +76,8 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     power_off_and_halt()
 }
 
-const BAND_ROWS: usize = 24;
-static mut BAND: [u16; ui::W as usize * BAND_ROWS] = [0; ui::W as usize * BAND_ROWS];
+// 40 x 240 = 9600 px (19.2 KiB): 8 vertical strips for full screen, 7 for menu body.
+static mut BAND: [u16; 40 * ui::H as usize] = [0; 40 * ui::H as usize];
 
 /// Backlight PWM compare per brightness level 1..=5 (PWM2: lower compare = brighter, 100 = off).
 const BACKLIGHT: [u32; 5] = [88, 72, 52, 28, 0];
@@ -104,7 +104,7 @@ fn apply_sound(cur: &mut Sound, want: Sound, duty: u32) {
 fn redraw_rows(app: &App, inp: &Inputs, rows: (i32, i32)) {
     // SAFETY: single-threaded, no interrupts; BAND is only used here.
     let band = unsafe { &mut *core::ptr::addr_of_mut!(BAND) };
-    ui::render_rows(band, rows, app.renderer(inp), lcd::push_rows);
+    ui::render_cols(band, (0, ui::W), rows, app.renderer(inp), lcd::push_rect);
 }
 
 fn read_inputs() -> Inputs {
@@ -134,18 +134,22 @@ extern "C" fn main() -> ! {
     }
     clock::init();
     power::hold(); // keep the power latch on before anything slow
+    backlight::set(100); // keep screen dark until the first clean frame is ready
     keys::init();
     lcd::init();
     battery::init();
     meter_uart::init();
     timer::init();
+    lcd::calibrate_vsync();
     if !settings.quiet_switch {
         buzzer::off(); // PA1 floats after reset: hold the buzzer driver low
     }
 
     let mut app = App::new(settings);
     let mut inp = read_inputs();
+    lcd::wait_vsync();
     redraw_rows(&app, &inp, (0, ui::H));
+    lcd::wait_vsync();
     apply_backlight(&app.s);
 
     let mut stream = Stream::default();
@@ -169,7 +173,10 @@ extern "C" fn main() -> ! {
         let mut reading = false;
         let mut status = false;
         let mut dirty = app.tick(now);
+        let menu_before = app.menu_view();
+        let menu_global = (app.s.english, app.s.quiet_switch);
         keys::set_instant(app.in_game());
+        keys::set_repeat_up(app.in_menu());
         match keys::poll(elapsed.min(u16::MAX as u32) as u16) {
             Some(keys::Event::Power) => shutdown(&app),
             Some(keys::Event::Key(k)) => {
@@ -227,17 +234,36 @@ extern "C" fn main() -> ! {
             shutdown(&app);
         }
         if dirty {
-            redraw_rows(&app, &inp, (0, ui::H));
-        } else {
+            let rows = if (app.s.english, app.s.quiet_switch) != menu_global {
+                (0, ui::H)
+            } else {
+                match (menu_before, app.menu_view()) {
+                    (Some((s0, t0)), Some((s1, t1))) if t0 == t1 => {
+                        let lo = s0.min(s1) - t0;
+                        let hi = s0.max(s1) - t0;
+                        (36 + lo as i32 * 50, 36 + hi as i32 * 50 + 46)
+                    }
+                    (Some(_), Some(_)) => (36, 236),
+                    _ => (0, ui::H),
+                }
+            };
+            lcd::wait_vsync();
+            redraw_rows(&app, &inp, rows);
+            if status && rows.0 >= STATUS_ROWS.1 {
+                lcd::wait_vsync();
+                redraw_rows(&app, &inp, STATUS_ROWS);
+            }
+        } else if status || reading || app.animating() {
+            lcd::wait_vsync();
+            if app.animating() {
+                app.step_anim();
+                redraw_rows(&app, &inp, (196, 232));
+            }
             if status {
                 redraw_rows(&app, &inp, STATUS_ROWS);
             }
             if reading {
                 redraw_rows(&app, &inp, READING_ROWS);
-            }
-            if app.animating() {
-                app.step_anim();
-                redraw_rows(&app, &inp, CAROUSEL_ROWS);
             }
         }
     }

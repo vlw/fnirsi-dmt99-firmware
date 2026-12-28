@@ -95,4 +95,7 @@ Both must pass. If the UI changed, also run `tools/screenshots.sh` (see below).
   the last value then (except NCV, where blank means "no field").
 - The range bar's full scale comes from the decimal point position (10^digits); the chip does
   not report its range otherwise.
-- Screen tearing is a known limitation: the panel's TE (vsync) pin is not wired to the MCU.
+- Software VSync: the panel's TE pin is not wired, but RD (PC7) is connected to the ST7789V.
+  The firmware expands the porch (BPA=127, FPA=127, RTNA=3, ~58.5 Hz, ~7.7 ms VBlank), polls
+  GSCAN (0x45) to start updates at VBlank, and streams 40-column vertical strips along X so writes
+  stay ahead of the scanline.

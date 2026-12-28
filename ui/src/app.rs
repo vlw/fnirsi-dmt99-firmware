@@ -412,6 +412,11 @@ impl App {
         self.screen == Screen::Menu
     }
 
+    /// Active menu `(sel, top)` when no modal dialog covers the list.
+    pub fn menu_view(&self) -> Option<(u8, u8)> {
+        (self.screen == Screen::Menu && self.confirm.is_none() && !self.about).then_some((self.sel, self.top))
+    }
+
     /// A frame from the measurement chip; returns true if the screen must be redrawn.
     pub fn on_frame(&mut self, f: Frame) -> bool {
         match f {
@@ -956,6 +961,9 @@ impl App {
     fn menu(&self, c: &mut Canvas) {
         for i in self.top..(self.top + VISIBLE).min(ITEMS) {
             let y = 36 + (i - self.top) as i32 * 50;
+            if y >= c.y0 + c.rows || y + 46 <= c.y0 {
+                continue;
+            }
             let sel = self.sel == i;
             let (bg, fg) = if sel { (PRIMARY_CONT, ON_PRIMARY_CONT) } else { (SURFACE, ON_SURFACE) };
             c.round_rect(12, y, W - 24, 46, 16, bg);
@@ -1008,8 +1016,9 @@ fn about_dialog(c: &mut Canvas, en: bool) {
     let mut v = Txt::<24>::new();
     let _ = write!(v, "DMT-99 custom v{VERSION}");
     c.text(&BODY, x + 24, y + 72, v.as_str(), ON_SURFACE);
-    let label_w = c.text(&SMALL, x + 24, y + 96, tr(en, "Автор:", "Author:"), ON_SURFACE_VAR);
-    c.text(&SMALL, x + 24 + label_w + 6, y + 96, AUTHOR, ON_SURFACE);
+    let author_label = tr(en, "Автор:", "Author:");
+    c.text(&SMALL, x + 24, y + 96, author_label, ON_SURFACE_VAR);
+    c.text(&SMALL, x + 24 + SMALL.width(author_label) + 6, y + 96, AUTHOR, ON_SURFACE);
     c.text(&crate::BRAND, x + 24, y + 124, IC_GITHUB, ON_SURFACE);
     c.text(&SMALL, x + 50, y + 122, REPO, PRIMARY);
     let (bw, bx, by) = (100, x + w - 24 - 100, y + h - 50);
@@ -1135,7 +1144,7 @@ fn battery_icon(c: &mut Canvas, right: i32, cy: i32, inp: &Inputs) -> i32 {
     let fw = bw * p / 100;
     if fw > 0 {
         let save = c.clip;
-        c.clip = (x, x + fw);
+        c.clip = (x.max(save.0), (x + fw).min(save.1));
         c.round_rect(x, y, bw, bh, 5, fill);
         c.clip = save;
     }
@@ -1285,6 +1294,51 @@ mod tests {
     }
 
     #[test]
+    fn render_cols_matches_full_frame() {
+        let mut a = App::new(Settings::default());
+        let inp = Inputs { battery_mv: 3850, charging: true };
+        a.set_mode(Mode::DcV);
+        a.on_frame(Frame::Event(a.mode() as u8));
+        a.on_frame(Frame::Display(Reading { symbols: [1, 2, 3, 4], decimal_after: 2, unit: 10, ac_dc: 2, ..Reading::default() }));
+        for open_menu in [false, true] {
+            if open_menu {
+                a.key(Key::Back);
+            }
+            let mut cols = std::vec![0u16; 320 * 240];
+            let mut expected = std::vec![0u16; 320 * 240];
+            crate::render_cols(&mut [0; 40 * 240], (0, 320), (0, 240), a.renderer(&inp), |buf, x0, y0, w, h| {
+                for dy in 0..h {
+                    let src = (dy * w) as usize;
+                    let dst = ((y0 + dy) * 320 + x0) as usize;
+                    cols[dst..dst + w as usize].copy_from_slice(&buf[src..src + w as usize]);
+                }
+            });
+            crate::render_frame(&mut [0; 320 * 24], |c| a.draw(c, &inp), |band, y, n| {
+                expected[y as usize * 320..(y + n) as usize * 320].copy_from_slice(band);
+            });
+            assert!(cols == expected, "render_cols mismatch (menu={open_menu})");
+        }
+        // Also verify About dialog matches pixel-for-pixel across vertical strips.
+        for _ in 0..13 {
+            a.key(Key::Down);
+        }
+        a.key(Key::Ok);
+        let mut cols = std::vec![0u16; 320 * 240];
+        let mut expected = std::vec![0u16; 320 * 240];
+        crate::render_cols(&mut [0; 40 * 240], (0, 320), (0, 240), a.renderer(&inp), |buf, x0, y0, w, h| {
+            for dy in 0..h {
+                let src = (dy * w) as usize;
+                let dst = ((y0 + dy) * 320 + x0) as usize;
+                cols[dst..dst + w as usize].copy_from_slice(&buf[src..src + w as usize]);
+            }
+        });
+        crate::render_frame(&mut [0; 320 * 24], |c| a.draw(c, &inp), |band, y, n| {
+            expected[y as usize * 320..(y + n) as usize * 320].copy_from_slice(band);
+        });
+        assert!(cols == expected, "render_cols mismatch (about)");
+    }
+
+    #[test]
     fn own_sounds() {
         use crate::meter::Reading;
         let mut a = App::new(Settings { own_ncv: true, own_continuity: true, ..Settings::default() });
@@ -1388,7 +1442,7 @@ mod tests {
     /// Draw `s` with `text_mid` at the centre of a small canvas and return its ink box centre.
     fn mid_of(f: &crate::font::Font, s: &str) -> (f32, f32) {
         let mut buf = [0u16; W as usize * 40];
-        let mut c = Canvas { buf: &mut buf, y0: 0, rows: 40, clip: (0, W) };
+        let mut c = Canvas { buf: &mut buf, x0: 0, y0: 0, stride: W, rows: 40, clip: (0, W) };
         c.text_mid(f, 100, 20, s, 0xFFFF);
         let (mut l, mut r, mut t, mut b) = (W, 0, 40, 0);
         for y in 0..40 {

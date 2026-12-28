@@ -256,10 +256,16 @@ pub mod keys {
     static mut HELD: [u16; 6] = [0; 6]; // repeat keys, then dual keys, then power
     static mut POWER_ARMED: bool = false;
     static mut INSTANT: bool = false;
+    static mut REPEAT_UP: bool = false;
 
     /// Games: arrows fire on press (no long-press variants); OK keeps short/long so it can exit.
     pub fn set_instant(on: bool) {
         unsafe { *core::ptr::addr_of_mut!(INSTANT) = on };
+    }
+
+    /// Menu: Up repeats while held just like Down (outside menu, holding Up is REL).
+    pub fn set_repeat_up(on: bool) {
+        unsafe { *core::ptr::addr_of_mut!(REPEAT_UP) = on };
     }
 
     pub fn init() {
@@ -290,8 +296,23 @@ pub mod keys {
             }
         }
         let instant = unsafe { *core::ptr::addr_of!(INSTANT) };
+        let repeat_up = unsafe { *core::ptr::addr_of!(REPEAT_UP) };
         for (i, &(pin, short, long)) in DUAL.iter().enumerate() {
             let h = &mut held[REPEAT.len() + i];
+            if repeat_up && short == Key::Up {
+                if low & (1 << pin) != 0 {
+                    let old = *h;
+                    *h = held_ticks(old, elapsed);
+                    let cur = *h;
+                    let repeats = |n: u16| n.saturating_sub(REPEAT_AFTER) / REPEAT_EVERY;
+                    if (old == 1 && cur >= 2) || repeats(cur) > repeats(old) {
+                        ev = Some(Event::Key(Key::Up));
+                    }
+                } else {
+                    *h = 0;
+                }
+                continue;
+            }
             if instant && short != Key::Ok {
                 if low & (1 << pin) != 0 {
                     *h = h.saturating_add(1);
@@ -346,6 +367,11 @@ pub mod timer {
         wr(TIM3 + 0x2C, 0xFFFF);
         wr(TIM3 + 0x14, 1); // UG: load the prescaler
         wr(TIM3, 1); // CEN
+    }
+
+    /// Raw 10 kHz counter (100 us per tick).
+    pub fn raw() -> u16 {
+        rd(TIM3 + 0x24) as u16
     }
 
     /// Ticks of 10 ms since `init`. Call at least every 6.5 s (the counter wraps at 65536 / 10 kHz).
@@ -481,7 +507,8 @@ pub mod settings_flash {
 }
 
 pub mod lcd {
-    //! ST7789-family panel on a 16-bit 8080 bus: PB0..15 data, PC3 RESET, PC4 CS, PC5 D/C, PC13 WR.
+    //! ST7789-family panel on a 16-bit 8080 bus: PB0..15 data, PC3 RESET, PC4 CS, PC5 D/C,
+    //! PC7 RD, PC13 WR.
     use super::*;
 
     const RST: u32 = 1 << 3;
@@ -490,10 +517,10 @@ pub mod lcd {
     const RD: u32 = 1 << 7;
     const WR_: u32 = 1 << 13;
 
-    // cmd, n, data... (stock V2.4 init table)
+    // cmd, n, data... (stock V2.4 init table, with BPA=127, FPA=127, RTNA=3 -> ~58.5 Hz, ~7.5 ms VBlank)
     const INIT: &[u8] = &[
-        0x36, 1, 0x00, 0x3A, 1, 0x05, 0xB2, 5, 0x0C, 0x0C, 0x00, 0x33, 0x33, 0xB7, 1, 0x35, 0xBB, 1, 0x28,
-        0xC0, 1, 0x2C, 0xC2, 1, 0x01, 0xC3, 1, 0x0B, 0xC4, 1, 0x20, 0xC6, 1, 0x0F, 0xD0, 2, 0xA4, 0xA1,
+        0x36, 1, 0x00, 0x3A, 1, 0x05, 0xB2, 5, 0x7F, 0x7F, 0x00, 0x33, 0x33, 0xB7, 1, 0x35, 0xBB, 1, 0x28,
+        0xC0, 1, 0x2C, 0xC2, 1, 0x01, 0xC3, 1, 0x0B, 0xC4, 1, 0x20, 0xC6, 1, 0x03, 0xD0, 2, 0xA4, 0xA1,
         0xE0, 14, 0xD0, 0x01, 0x08, 0x0F, 0x11, 0x2A, 0x36, 0x55, 0x44, 0x3A, 0x0B, 0x06, 0x11, 0x20,
         0xE1, 14, 0xD0, 0x02, 0x07, 0x0A, 0x0B, 0x18, 0x34, 0x43, 0x4A, 0x2B, 0x1B, 0x1C, 0x22, 0x1F,
     ];
@@ -537,6 +564,25 @@ pub mod lcd {
         wr(GPIOC + BSHR, CS);
     }
 
+    fn stream_fast(px: &[u16]) {
+        if px.is_empty() {
+            return;
+        }
+        wr(GPIOC + BSHR, DC);
+        wr(GPIOC + BCR, CS);
+        let mut prev = !px[0];
+        for &p in px {
+            if p != prev {
+                wr(GPIOB + OUTDR, p as u32);
+                prev = p;
+            }
+            wr(GPIOC + BCR, WR_);
+            unsafe { core::arch::asm!("nop") };
+            wr(GPIOC + BSHR, WR_);
+        }
+        wr(GPIOC + BSHR, CS);
+    }
+
     pub fn init() {
         wr(GPIOC + BSHR, RST | CS | DC | RD | WR_);
         for pin in [3, 4, 5, 7, 13] {
@@ -571,6 +617,91 @@ pub mod lcd {
     /// Send `rows` full-width rows starting at `y0`.
     pub fn push_rows(px: &[u16], y0: i32, rows: i32) {
         window(0, y0 as u16, 319, (y0 + rows - 1) as u16);
-        stream(px.iter().copied());
+        stream_fast(px);
+    }
+
+    /// Send a `w x h` rectangle at `(x0, y0)`.
+    pub fn push_rect(px: &[u16], x0: i32, y0: i32, w: i32, h: i32) {
+        window(x0 as u16, y0 as u16, (x0 + w - 1) as u16, (y0 + h - 1) as u16);
+        stream_fast(px);
+    }
+
+    static mut VSYNC_END: u16 = 0; // active scan end line (0 = vsync disabled)
+    static mut VSYNC_START: u16 = 0; // active scan start line
+
+    #[inline(never)]
+    fn rd_wait() {
+        // ~500 ns at 144 MHz; generous vs ST7789 t_rdl (45 ns) and t_rdh (90 ns)
+        for _ in 0..32 {
+            unsafe { core::arch::asm!("nop") };
+        }
+    }
+
+    /// Read `out.len()` raw RD pulses after sending command `c` (no dummy pulse skipped).
+    fn read_raw(c: u8, out: &mut [u8]) {
+        wr(GPIOC + BCR, DC);
+        wr(GPIOC + BCR, CS);
+        wr(GPIOB + OUTDR, c as u32);
+        strobe();
+        // Switch PB0..15 to input with pull-down so an unconnected bus reads 0.
+        wr(GPIOB + OUTDR, 0);
+        wr(GPIOB, 0x8888_8888);
+        wr(GPIOB + 4, 0x8888_8888);
+        wr(GPIOC + BSHR, DC);
+        rd_wait();
+        for slot in out.iter_mut() {
+            wr(GPIOC + BCR, RD);
+            rd_wait();
+            *slot = (rd(GPIOB + INDR) & 0xFF) as u8;
+            wr(GPIOC + BSHR, RD);
+            rd_wait();
+        }
+        wr(GPIOC + BSHR, CS);
+        wr(GPIOB, 0x3333_3333);
+        wr(GPIOB + 4, 0x3333_3333);
+    }
+
+    fn scanline() -> u16 {
+        let mut b = [0u8; 3];
+        read_raw(0x45, &mut b);
+        (((b[1] & 1) as u16) << 8) | b[2] as u16
+    }
+
+    /// Sample ST7789 GSCAN (0x45) over ~25 ms to find active scanline bounds for software VSync.
+    pub fn calibrate_vsync() {
+        let t0 = super::timer::raw();
+        let mut max = 0u16;
+        while super::timer::raw().wrapping_sub(t0) < 250 {
+            let s = scanline();
+            if s > max {
+                max = s;
+            }
+        }
+        let active_end = if max > 320 { max - 1 } else { 0 };
+        let active_start = active_end.saturating_sub(320);
+        unsafe {
+            *core::ptr::addr_of_mut!(VSYNC_END) = active_end;
+            *core::ptr::addr_of_mut!(VSYNC_START) = active_start;
+        }
+    }
+
+    /// Wait for the start of VBlank (max 22 ms timeout so it can never hang).
+    pub fn wait_vsync() {
+        let active_end = unsafe { *core::ptr::addr_of!(VSYNC_END) };
+        if active_end == 0 {
+            return;
+        }
+        let active_start = unsafe { *core::ptr::addr_of!(VSYNC_START) };
+        let hi = active_end.saturating_sub(120);
+        let t0 = super::timer::raw();
+        let mut seen_active = false;
+        while super::timer::raw().wrapping_sub(t0) < 220 {
+            let s = scanline();
+            if s >= hi && s < active_end {
+                seen_active = true;
+            } else if seen_active && (s >= active_end || s < active_start) {
+                return;
+            }
+        }
     }
 }
