@@ -568,9 +568,9 @@ pub mod lcd {
         stream(core::iter::repeat(color).take(320 * 240));
     }
 
-    /// Send `rows` full-width rows starting at `y0`.
-    pub fn push_rows(px: &[u16], y0: i32, rows: i32) {
-        window(0, y0 as u16, 319, (y0 + rows - 1) as u16);
+    /// Send a `w` x `h` rectangle with its top left corner at `x`, `y`.
+    pub fn push(px: &[u16], x: i32, y: i32, w: i32, h: i32) {
+        window(x as u16, y as u16, (x + w - 1) as u16, (y + h - 1) as u16);
         stream(px.iter().copied());
     }
 }

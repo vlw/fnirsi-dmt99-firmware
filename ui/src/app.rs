@@ -1008,7 +1008,9 @@ fn about_dialog(c: &mut Canvas, en: bool) {
     let mut v = Txt::<24>::new();
     let _ = write!(v, "DMT-99 custom v{VERSION}");
     c.text(&BODY, x + 24, y + 72, v.as_str(), ON_SURFACE);
-    let label_w = c.text(&SMALL, x + 24, y + 96, tr(en, "Автор:", "Author:"), ON_SURFACE_VAR);
+    let label = tr(en, "Автор:", "Author:");
+    c.text(&SMALL, x + 24, y + 96, label, ON_SURFACE_VAR);
+    let label_w = SMALL.width(label);
     c.text(&SMALL, x + 24 + label_w + 6, y + 96, AUTHOR, ON_SURFACE);
     c.text(&crate::BRAND, x + 24, y + 124, IC_GITHUB, ON_SURFACE);
     c.text(&SMALL, x + 50, y + 122, REPO, PRIMARY);
@@ -1135,7 +1137,7 @@ fn battery_icon(c: &mut Canvas, right: i32, cy: i32, inp: &Inputs) -> i32 {
     let fw = bw * p / 100;
     if fw > 0 {
         let save = c.clip;
-        c.clip = (x, x + fw);
+        c.clip = (x.max(save.0), (x + fw).min(save.1));
         c.round_rect(x, y, bw, bh, 5, fill);
         c.clip = save;
     }
@@ -1261,9 +1263,13 @@ mod tests {
         let mut inp = Inputs::default();
         let mut pixels = std::vec![0u16; 320 * 240];
         let mut expected = pixels.clone();
-        let paint = |a: &App, inp: &Inputs, rows, screen: &mut [u16]| {
-            crate::render_rows(&mut [0; 320 * 24], rows, a.renderer(inp), |band, y, n| {
-                screen[y as usize * 320..(y + n) as usize * 320].copy_from_slice(band);
+        let mut panel = crate::Panel::new();
+        let mut paint = |a: &App, inp: &Inputs, rows, screen: &mut [u16]| {
+            panel.render(&mut [0; crate::STRIP_PIXELS], rows, a.renderer(inp), |px, x, y, w, _| {
+                for (r, row) in px.chunks(w as usize).enumerate() {
+                    let at = ((y + r as i32) * W + x) as usize;
+                    screen[at..at + w as usize].copy_from_slice(row);
+                }
             });
         };
         a.set_mode(Mode::DcV);
@@ -1277,9 +1283,7 @@ mod tests {
             for rows in [STATUS_ROWS, READING_ROWS, CAROUSEL_ROWS] {
                 paint(&a, &inp, rows, &mut pixels);
             }
-            crate::render_frame(&mut [0; 320 * 24], |c| a.draw(c, &inp), |band, y, n| {
-                expected[y as usize * 320..(y + n) as usize * 320].copy_from_slice(band);
-            });
+            a.draw(&mut Canvas::new(&mut expected, 0, W, 0, crate::H), &inp);
             assert!(pixels == expected);
         }
     }
@@ -1388,7 +1392,7 @@ mod tests {
     /// Draw `s` with `text_mid` at the centre of a small canvas and return its ink box centre.
     fn mid_of(f: &crate::font::Font, s: &str) -> (f32, f32) {
         let mut buf = [0u16; W as usize * 40];
-        let mut c = Canvas { buf: &mut buf, y0: 0, rows: 40, clip: (0, W) };
+        let mut c = Canvas::new(&mut buf, 0, W, 0, 40);
         c.text_mid(f, 100, 20, s, 0xFFFF);
         let (mut l, mut r, mut t, mut b) = (W, 0, 40, 0);
         for y in 0..40 {

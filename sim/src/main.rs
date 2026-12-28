@@ -96,11 +96,14 @@ fn fake_chip(mode: Mode, t: u32) -> [u8; 12] {
     }
 }
 
-/// Render through the same band path as the device, into a full-screen buffer.
+/// Render through the same strip path as the device, into a full-screen buffer.
 fn render(app: &App, inp: &Inputs, fb: &mut [u16]) {
-    let mut band = vec![0u16; (W * 24) as usize];
-    ui::render_frame(&mut band, |c| app.draw(c, inp), |px, y0, rows| {
-        fb[(y0 * W) as usize..((y0 + rows) * W) as usize].copy_from_slice(px);
+    let mut strip = vec![0u16; ui::STRIP_PIXELS];
+    ui::Panel::new().render(&mut strip, (0, H), app.renderer(inp), |px, x, y, w, _| {
+        for (r, row) in px.chunks(w as usize).enumerate() {
+            let at = ((y + r as i32) * W + x) as usize;
+            fb[at..at + w as usize].copy_from_slice(row);
+        }
     });
 }
 

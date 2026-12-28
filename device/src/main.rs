@@ -76,8 +76,8 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     power_off_and_halt()
 }
 
-const BAND_ROWS: usize = 24;
-static mut BAND: [u16; ui::W as usize * BAND_ROWS] = [0; ui::W as usize * BAND_ROWS];
+static mut STRIP: [u16; ui::STRIP_PIXELS] = [0; ui::STRIP_PIXELS];
+static mut PANEL: ui::Panel = ui::Panel::new();
 
 /// Backlight PWM compare per brightness level 1..=5 (PWM2: lower compare = brighter, 100 = off).
 const BACKLIGHT: [u32; 5] = [88, 72, 52, 28, 0];
@@ -102,9 +102,9 @@ fn apply_sound(cur: &mut Sound, want: Sound, duty: u32) {
 }
 
 fn redraw_rows(app: &App, inp: &Inputs, rows: (i32, i32)) {
-    // SAFETY: single-threaded, no interrupts; BAND is only used here.
-    let band = unsafe { &mut *core::ptr::addr_of_mut!(BAND) };
-    ui::render_rows(band, rows, app.renderer(inp), lcd::push_rows);
+    // SAFETY: single-threaded, no interrupts; STRIP and PANEL are only used here.
+    let (strip, panel) = unsafe { (&mut *core::ptr::addr_of_mut!(STRIP), &mut *core::ptr::addr_of_mut!(PANEL)) };
+    panel.render(strip, rows, app.renderer(inp), lcd::push);
 }
 
 fn read_inputs() -> Inputs {
