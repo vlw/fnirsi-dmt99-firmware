@@ -9,7 +9,7 @@ with a Material 3 interface, a PC simulator and a one-click Linux flasher.**
 
 ![Rust](https://img.shields.io/badge/Rust-no__std-orange?logo=rust)
 ![RISC-V](https://img.shields.io/badge/RISC--V-CH32V303-blue)
-![Version](https://img.shields.io/badge/version-1.3.0-green)
+![Version](https://img.shields.io/badge/version-1.4.0-green)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
 <img src="docs/screenshots/dcv.png" width="320" alt="DC voltage">&nbsp;<img src="docs/screenshots/menu.png" width="320" alt="Settings">
@@ -25,8 +25,9 @@ with a Material 3 interface, a PC simulator and a one-click Linux flasher.**
 - **Typography done properly.** Roboto glyphs are supersampled and stored in two sub-pixel
   phases, laid out with a 1/16 px pen and the font's kerning, so words keep even spacing on a
   320×240 panel.
-- **Fast.** Boots in a fraction of the stock time, because nothing is decoded from flash.
-  Only changed screen strips are redrawn while the mode strip animates.
+- **Fast and tear-free.** Boots cleanly in a fraction of the stock time, because nothing is
+  decoded from flash. Only changed screen regions are redrawn, synced to the panel's scanline
+  for tear-free animations and menu scrolling.
 - **Stock-like controls.** Same buttons, same mode groups, plus long presses for DC/AC and REL.
 - **Quiet.** Optionally mutes the measurement chip's beep on power-on and on every mode
   change, and can replace its NCV and continuity sounds with the firmware's own, at your volume.
@@ -62,7 +63,8 @@ with a Material 3 interface, a PC simulator and a one-click Linux flasher.**
 | **● Centre** | AUTO | Settings / back |
 | **Power** | Power off (saves settings) | — |
 
-In the menu ▲/▼ move between rows, ◀/▶ change a value and OK toggles or opens it.
+In the menu ▲/▼ move between rows (hold either to scroll continuously), ◀/▶ change a value
+and OK toggles or opens it.
 In games the arrows react on press, OK is the action button and holding OK leaves the game.
 
 ## Settings
@@ -191,7 +193,7 @@ The [build workflow](.github/workflows/build.yml) tests and builds every push. T
 version, bump `version` in `ui/Cargo.toml` (the firmware shows it in *About*), commit, then:
 
 ```bash
-git tag v1.3.0 && git push origin v1.3.0
+git tag v1.4.0 && git push origin v1.4.0
 ```
 
 The workflow checks that the tag matches the version, signs a build provenance attestation
@@ -201,11 +203,11 @@ The workflow checks that the tag matches the version, signs a build provenance a
 workflow from the tagged commit:
 
 ```bash
-gh attestation verify DMT99-custom-v1.3.0.BIN -R vlw/fnirsi-dmt99-firmware
+gh attestation verify DMT99-custom-v1.4.0.BIN -R vlw/fnirsi-dmt99-firmware
 ```
 
 The build is also reproducible (the Rust version is pinned), so you can check it without
-trusting GitHub at all: `git checkout v1.3.0 && ./build.sh` gives the same SHA-256 as the
+trusting GitHub at all: `git checkout v1.4.0 && ./build.sh` gives the same SHA-256 as the
 release's `.sha256` file.
 
 ## How it works
@@ -213,7 +215,7 @@ release's `.sha256` file.
 | Part | Interface |
 |---|---|
 | MCU | WCH CH32V303RCT6, RISC-V, 144 MHz (8 MHz HSE × 18) |
-| Display | 320×240 ST7789-family panel, 16-bit 8080 bus on GPIOB, PC3–PC5/PC13 control |
+| Display | 320×240 ST7789-family panel, 16-bit 8080 bus on GPIOB, PC3–PC5/PC7/PC13 control |
 | Backlight | TIM8 CH1, PC6 |
 | Buttons | PC8–PC12, power key PC2, power latch PC1 |
 | Buzzer | TIM2 CH2, PA1 (shared with the measurement chip) |
@@ -229,8 +231,11 @@ release's `.sha256` file.
 - **Quiet switching.** The chip drives the shared buzzer by itself. Holding PA1 high while the
   chip would beep keeps the driver saturated, so the chip's tone cannot sound. The firmware
   releases it 250 ms after the chip confirms the new mode.
-- **Rendering.** The screen is drawn in 24-row bands into a 15 KB buffer: there is no RAM for
-  a full frame. Each band is streamed to the panel.
+- **Rendering and VSync.** There is no RAM for a full framebuffer, so the screen is drawn in
+  40-column vertical strips into a 19 KB buffer and streamed immediately to the panel. Although
+  the TE pin is not wired, `RD` (PC7) is connected: the firmware polls ST7789V `GSCAN` (`0x45`)
+  with an enlarged VBlank porch and races vertical strips ahead of the scanline, eliminating
+  tearing across all screens.
 - **Image layout.** The app links at `0x6400` behind the 25 KB stock bootloader, with the
   same header and vector-table position as the stock image.
 
