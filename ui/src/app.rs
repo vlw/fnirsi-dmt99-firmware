@@ -81,6 +81,8 @@ pub struct Settings {
     pub own_continuity: bool,
     /// the bar under the reading that shows how much of the range is used
     pub range_bar: bool,
+    /// pause the modes for live circuits while the cable is in
+    pub usb_guard: bool,
     /// recording interval, index into log::STEPS
     pub log_step: u8,
 }
@@ -104,6 +106,7 @@ impl Default for Settings {
             own_ncv: false,
             own_continuity: false,
             range_bar: true,
+            usb_guard: true,
             log_step: 0,
         }
     }
@@ -119,7 +122,7 @@ impl Settings {
             | (self.own_ncv as u8) << 5
             | (self.own_continuity as u8) << 6
             | (!self.range_bar as u8) << 7; // inverted: settings saved before this bit existed keep the bar
-        [FORMAT, self.brightness, self.auto_off, self.volume, self.mode, flags, self.log_step, 0]
+        [FORMAT, self.brightness, self.auto_off, self.volume, self.mode, flags, self.log_step, !self.usb_guard as u8]
     }
     pub fn from_bytes(b: &[u8; 8]) -> Option<Self> {
         let f = |bit: u8| b[5] >> bit & 1 != 0;
@@ -136,6 +139,7 @@ impl Settings {
             own_ncv: f(5),
             own_continuity: f(6),
             range_bar: !f(7),
+            usb_guard: b[7] & 1 == 0, // 0 in settings saved before this one existed
             log_step: b[6], // 0 in settings saved before recording existed
         };
         let ok = b[0] == FORMAT
@@ -179,7 +183,7 @@ enum Screen {
     Log,
 }
 
-const ITEMS: u8 = 15;
+const ITEMS: u8 = 16;
 const LABEL_X: i32 = 58;
 
 /// The control on the right of a menu row.
@@ -229,6 +233,14 @@ fn difference((m, d, u): (i32, i32, u8), (base, div, unit): (i32, i32, u8)) -> (
     let step = a.max(b) * (1000 / precision as i64);
     let rounded = (delta + delta.signum() * (step / 2)) / step;
     (rounded as i32, precision, out)
+}
+
+/// Volts, AC or DC, from which a paused mode warns.
+const DANGER: i32 = 30;
+
+/// The live wire mode has found one.
+fn live_wire(r: Reading) -> bool {
+    r.symbols[0] != 14 && !r.is_blank()
 }
 
 /// Shorted probes in continuity: the chip shows a small number of volts.
@@ -292,8 +304,10 @@ pub struct App {
     shown_second: Option<u32>,
     /// erasing the recordings was confirmed: the device does it after the next redraw
     wipe: bool,
-    /// the cable is in: only modes for parts without power measure
+    /// the cable is in: only modes for parts without power measure, unless the user has switched that off
     cable: bool,
+    /// a paused mode sees a dangerous voltage on the probes
+    danger: bool,
     /// quiet mode, see `set_silent`; never saved
     silent: bool,
     /// the chip has just confirmed a mode: its next reading is made up, 0 °C in a room of 20
@@ -371,6 +385,7 @@ impl App {
             shown_second: None,
             wipe: false,
             cable: false,
+            danger: false,
             rel_ac: 0,
             silent: false,
             settling: false,
@@ -421,6 +436,7 @@ impl App {
         }
         let was_paused = self.paused();
         self.cable = on;
+        self.danger = false;
         self.close();
         if on {
             self.silent = false; // the screen warns about the probes
@@ -441,7 +457,7 @@ impl App {
 
     /// Straight to a mode, without going through the others. Refused with the cable in if the mode is for live circuits.
     pub fn select(&mut self, m: Mode) {
-        if self.cable && !m.without_power() {
+        if self.guarded() && !m.without_power() {
             return;
         }
         self.close();
@@ -450,10 +466,12 @@ impl App {
         }
     }
 
-    /// All settings at once; the mode has `select`, and the interval of a running recording stays.
+    /// All settings at once; the mode has `select`, the interval of a running recording stays, and with the cable in the
+    /// protection from it.
     pub fn set_settings(&mut self, s: Settings) {
         let log_step = if self.log.recording() { self.s.log_step } else { s.log_step };
-        self.s = Settings { mode: self.s.mode, log_step, ..s };
+        let usb_guard = if self.cable { self.s.usb_guard } else { s.usb_guard };
+        self.s = Settings { mode: self.s.mode, log_step, usb_guard, ..s };
     }
 
     /// Quiet mode: the screen is off and nothing sounds, the PC shows the readings. A key of the meter, the cable or an empty
@@ -507,7 +525,11 @@ impl App {
 
     /// The cable is in and the mode is one for live circuits: readings are ignored.
     pub fn paused(&self) -> bool {
-        self.cable && !self.mode().without_power()
+        self.guarded() && !self.mode().without_power()
+    }
+
+    fn guarded(&self) -> bool {
+        self.cable && self.s.usb_guard
     }
 
     /// The recording time or state on screen is out of date: (redraw everything, redraw the status bar).
@@ -559,6 +581,9 @@ impl App {
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.sound(t10);
         }
+        if self.danger {
+            return if t10 % 40 < 20 { Sound::Tone { hz: 2700 } } else { Sound::Free };
+        }
         let r = self.live;
         match self.mode() {
             Mode::Ncv if self.s.own_ncv => {
@@ -592,7 +617,7 @@ impl App {
     fn chip_beeps(&self) -> bool {
         self.live.is_some_and(|r| match self.mode() {
             Mode::Ncv => r.symbols.contains(&16),
-            Mode::Live => r.symbols[0] != 14 && !r.is_blank(),
+            Mode::Live => live_wire(r),
             Mode::Diode => shorted(r),
             _ => false,
         })
@@ -651,7 +676,13 @@ impl App {
                 }
                 false
             }
-            Frame::Display(_) if self.paused() => false,
+            Frame::Display(r) if self.paused() => {
+                let danger = match self.mode() {
+                    Mode::Live => live_wire(r),
+                    _ => r.unit == 6 && r.number().map_or(r.is_overload(), |(m, d)| m.abs() >= DANGER * d),
+                };
+                core::mem::replace(&mut self.danger, danger) != danger
+            }
             Frame::Display(_) if core::mem::take(&mut self.settling) => false,
             Frame::Display(r) => {
                 self.live = Some(r);
@@ -677,7 +708,7 @@ impl App {
 
     /// Handle a key; returns true if the screen must be redrawn.
     pub fn key(&mut self, k: Key) -> bool {
-        if self.cable {
+        if self.guarded() {
             return self.cable_key(k);
         }
         match self.screen {
@@ -795,6 +826,7 @@ impl App {
         self.rel = None;
         self.hold = false;
         self.settling = false;
+        self.danger = false;
         self.command = Some(m.command());
         self.awaiting = Some(m as u8);
         self.retries = 0;
@@ -905,6 +937,9 @@ impl App {
                         self.s = Settings { mode: self.s.mode, ..Settings::default() };
                     }
                     self.confirm = None;
+                    if self.guarded() {
+                        self.close();
+                    }
                 }
                 Key::Back => self.confirm = None,
                 _ => return false,
@@ -920,7 +955,7 @@ impl App {
             Key::RightLong => return self.menu_key(Key::Right),
             Key::Down => self.sel = (self.sel + 1) % ITEMS,
             Key::Left | Key::Right | Key::Ok => match self.sel {
-                0 if k == Key::Ok => {
+                0 if k == Key::Ok && !self.cable => {
                     self.screen = Screen::Log;
                     self.log_sel = 0;
                 }
@@ -936,14 +971,18 @@ impl App {
                 9 => s.range_bar = !s.range_bar,
                 10 => s.fahrenheit = !s.fahrenheit,
                 11 => s.english = !s.english,
-                12 if k == Key::Ok => self.confirm = Some(0), // ask first; "Отмена" preselected
-                13 if k == Key::Ok => {
+                12 => s.usb_guard = !s.usb_guard,
+                13 if k == Key::Ok => self.confirm = Some(0), // ask first; "Отмена" preselected
+                14 if k == Key::Ok => {
                     self.screen = Screen::Games;
                     self.game_sel = 0;
                 }
-                14 if k == Key::Ok => self.about = true,
+                15 if k == Key::Ok => self.about = true,
                 _ => return false,
             },
+        }
+        if self.guarded() {
+            self.close(); // the protection was just switched on with the cable in
         }
         if self.sel < self.top {
             self.top = self.sel;
@@ -1043,7 +1082,8 @@ impl App {
         c.text(&BODY, STATUS_MARGIN, status_baseline(), tr(en, "Кабель подключён", "Cable connected"), ON_SURFACE);
         battery_icon(c, W - STATUS_MARGIN, STATUS_CY, inp);
         c.round_rect(12, 36, W - 24, 192, 28, SURFACE);
-        c.text_mid(&TITLE, W / 2, 84, tr(en, "Измерения на паузе", "Measuring is paused"), ON_SURFACE);
+        let (title, color) = if self.danger { (tr(en, "Опасное напряжение", "Dangerous voltage"), RED) } else { (tr(en, "Измерения на паузе", "Measuring is paused"), ON_SURFACE) };
+        c.text_mid(&TITLE, W / 2, 84, title, color);
         c.text_mid(&BODY, W / 2, 130, tr(en, "Снимите щупы с цепи", "Keep the probes off circuits"), RED);
         for (i, (ru, english)) in CABLE_HINT.iter().enumerate() {
             c.text_mid(&SMALL, W / 2, 176 + 24 * i as i32, tr(en, ru, english), ON_SURFACE_VAR);
@@ -1244,8 +1284,9 @@ impl App {
             9 => (IC_LINEAR_SCALE, tr(en, "Полоса диапазона", "Range bar"), Control::Switch(s.range_bar)),
             10 => (IC_THERMOSTAT, tr(en, "Температура", "Temperature"), text(if s.fahrenheit { "°F" } else { "°C" })),
             11 => (IC_LANGUAGE, tr(en, "Язык", "Language"), text(tr(en, "Русский", "English"))),
-            12 => (IC_RESTART_ALT, tr(en, "Сброс настроек", "Reset settings"), text("OK")),
-            13 => (IC_SPORTS_ESPORTS, tr(en, "Игры", "Games"), text("›")),
+            12 => (IC_CABLE, tr(en, "Защита при USB", "USB protection"), Control::Switch(s.usb_guard)),
+            13 => (IC_RESTART_ALT, tr(en, "Сброс настроек", "Reset settings"), text("OK")),
+            14 => (IC_SPORTS_ESPORTS, tr(en, "Игры", "Games"), text("›")),
             _ => {
                 let mut v = Txt::<16>::new();
                 let _ = write!(v, "v{VERSION}");
@@ -1795,6 +1836,81 @@ mod tests {
     }
 
     #[test]
+    fn dangerous_voltage_with_the_cable_in() {
+        let frame = |symbols, unit| Frame::Display(Reading { symbols, decimal_after: if unit == 6 { 3 } else { 0 }, unit, ..Reading::default() });
+        let (mains, low) = (frame([2, 2, 0, 0], 6), frame([0, 2, 9, 9], 6)); // 220.0 V, 29.9 V
+        let alarm = |a: &App| (0..40).any(|t| a.sound(t) == Sound::Tone { hz: 2700 }) && (0..40).any(|t| a.sound(t) == Sound::Free);
+        for m in [Mode::Auto, Mode::DcV, Mode::AcV] {
+            let mut a = App::new(Settings::default());
+            a.select(m);
+            confirm(&mut a);
+            a.on_frame(mains);
+            assert!(!a.danger, "no cable, no danger");
+            a.set_cable(true);
+            assert!(a.on_frame(mains) && alarm(&a), "{}", m.name(true));
+            assert!(!a.on_frame(mains), "drawn once");
+            assert!(a.on_frame(low) && !alarm(&a));
+            assert!(!a.on_frame(frame([2, 2, 0, 0], 7)), "millivolts");
+            assert!(a.on_frame(frame([17, 0, 14, 17], 6)) && alarm(&a), "over range");
+            assert!(a.key(Key::Down) && !alarm(&a), "another mode");
+            a.select(m);
+            assert_eq!(a.mode(), Mode::Temp);
+        }
+        let mut a = App::new(Settings::default());
+        a.select(Mode::Live);
+        confirm(&mut a);
+        a.set_cable(true);
+        assert!(!a.on_frame(frame([14, 14, 14, 14], 1)));
+        assert!(a.on_frame(frame([13, 1, 1, 1], 1)) && alarm(&a));
+        assert!(a.set_cable(false) && !alarm(&a));
+    }
+
+    #[test]
+    fn protection_from_the_cable_can_be_switched_off() {
+        let volt = Frame::Display(Reading { symbols: [2, 2, 0, 1], decimal_after: 3, unit: 6, ..Reading::default() });
+        let mut old = Settings { usb_guard: false, ..Settings::default() }.to_bytes();
+        assert!(!Settings::from_bytes(&old).unwrap().usb_guard);
+        old[7] = 0; // saved by an older version
+        assert!(Settings::from_bytes(&old).unwrap().usb_guard);
+        let mut a = App::new(Settings { mode: 1, ..Settings::default() });
+        a.key(Key::Back);
+        for _ in 0..4 {
+            a.key(Key::Up);
+        }
+        assert_eq!(a.item(a.sel).1, "Защита при USB");
+        assert!(a.key(Key::Ok) && !a.s.usb_guard);
+        a.key(Key::Back);
+        a.select(Mode::DcV);
+        confirm(&mut a);
+        a.set_cable(true);
+        // everything works as without the cable
+        assert!(!a.paused() && a.on_frame(volt) && a.reading.is_some());
+        assert_eq!(a.sound(0), Sound::Free);
+        a.select(Mode::AcV);
+        assert_eq!(a.mode(), Mode::AcV);
+        // the PC does not switch the protection while the cable is in
+        a.set_settings(Settings::default());
+        assert!(!a.s.usb_guard);
+        // no recording: writing the flash would disturb USB
+        a.key(Key::Back);
+        a.sel = 0;
+        assert!(a.in_menu() && !a.key(Key::Ok) && a.screen == Screen::Menu);
+        // back on with the cable in: at once, out of the menu
+        a.sel = 12;
+        assert!(a.key(Key::Ok) && a.s.usb_guard && a.paused() && !a.in_menu());
+        assert!(!a.key(Key::Back) && !a.in_menu());
+        // the same through "reset settings"
+        a.set_cable(false);
+        a.set_settings(Settings { usb_guard: false, ..Settings::default() });
+        a.set_cable(true);
+        a.key(Key::Back);
+        a.sel = 13;
+        a.key(Key::Ok);
+        a.key(Key::Right);
+        assert!(a.key(Key::Ok) && a.paused() && !a.in_menu());
+    }
+
+    #[test]
     fn cable_keeps_modes_for_parts_without_power() {
         let temp = |n| Frame::Display(Reading { symbols: [0, 0, 2, n], unit: 21, ..Reading::default() });
         let mut a = App::new(Settings { mode: 1, ..Settings::default() });
@@ -1904,7 +2020,7 @@ mod tests {
     fn reset_needs_confirmation() {
         let mut a = App::new(Settings { brightness: 1, ..Settings::default() });
         a.key(Key::Back); // menu
-        for _ in 0..12 {
+        for _ in 0..13 {
             a.key(Key::Down); // "Сброс настроек"
         }
         a.key(Key::Ok);
@@ -1939,7 +2055,7 @@ mod tests {
     fn games_flow() {
         let mut a = App::new(Settings::default());
         a.key(Key::Back); // menu
-        for _ in 0..13 {
+        for _ in 0..14 {
             a.key(Key::Down); // "Игры", the second to last row
         }
         a.key(Key::Ok);
@@ -2064,11 +2180,11 @@ mod tests {
             assert_eq!(a.state()[..3], [1, row, 0]);
             a.key(Key::Down);
         }
-        for _ in 0..12 {
+        for _ in 0..13 {
             a.key(Key::Down);
         }
         a.key(Key::Ok);
-        assert_eq!(a.state()[..3], [1, 12, 2]);
+        assert_eq!(a.state()[..3], [1, 13, 2]);
         a.key(Key::Right);
         assert_eq!(a.state()[2], 3);
         a.key(Key::Back);
