@@ -18,7 +18,7 @@ use link::Link;
 use ui::app::{App, Inputs, Settings, Sound};
 use ui::meter::{Frame, Stream};
 use ui::app::{battery_percent, CAROUSEL_ROWS, READING_ROWS, STATUS_ROWS};
-use wire::{Status, Wire};
+use wire::{Ask, Status, Wire};
 
 core::arch::global_asm!(
     r#"
@@ -176,6 +176,10 @@ extern "C" fn main() -> ! {
     let mut idle: u32 = 0;
     let mut was_menu = false;
     let mut save = false;
+    // from the PC: a key to press, whether it waits for the state, whether everything must be drawn again
+    let mut remote = None;
+    let mut told = true;
+    let mut redraw = false;
     // chip-beep masking: runs from power-on until the first mode is confirmed, then after each command
     let mut sound = if settings.quiet_switch { Sound::Mask } else { Sound::Free };
     let mut tail: u32 = if settings.quiet_switch { MASK_TAIL_TICKS } else { 0 };
@@ -193,7 +197,7 @@ extern "C" fn main() -> ! {
         idle = idle.saturating_add(elapsed);
         let mut reading = false;
         let mut status = false;
-        let mut dirty = app.tick(now);
+        let mut dirty = app.tick(now) | core::mem::take(&mut redraw);
         if app.take_wipe() {
             log_flash::erase();
             app.log.attach(&log_flash::Log);
@@ -213,7 +217,8 @@ extern "C" fn main() -> ! {
             idle = 0;
         }
         keys::set_instant(app.in_game());
-        match keys::poll(elapsed.min(u16::MAX as u32) as u16) {
+        let pressed = keys::poll(elapsed.min(u16::MAX as u32) as u16);
+        match pressed.or_else(|| remote.take().map(keys::Event::Key)) {
             Some(keys::Event::Power) => shutdown(&mut app),
             Some(keys::Event::Key(k)) => {
                 idle = 0;
@@ -310,7 +315,11 @@ extern "C" fn main() -> ! {
             }
         }
         link.set(app.cable()); // after drawing: it takes a moment
-        if wire.poll(|| {
+        if !told && remote.is_none() {
+            wire.state(app.state(), inp.battery_mv);
+            told = true;
+        }
+        let ask = wire.poll(|| {
             if app.log.recording() || app.log.used() as u32 * ui::log::PAGE as u32 * 4 > wire::FREE_FOR_RECORDINGS {
                 Status::Recordings
             } else if battery::millivolts() < 3600 && !battery::charging() {
@@ -318,12 +327,29 @@ extern "C" fn main() -> ! {
             } else {
                 Status::Ok
             }
-        }) {
-            app.log.flush(&mut log_flash::Log);
-            settings_flash::save(&app.s.to_bytes());
-            link.set(false);
-            apply_sound(&mut sound, Sound::Mask, 0);
-            wire.update();
+        });
+        match ask {
+            None => continue,
+            Some(Ask::Update) => {
+                app.log.flush(&mut log_flash::Log);
+                settings_flash::save(&app.s.to_bytes());
+                link.set(false);
+                apply_sound(&mut sound, Sound::Mask, 0);
+                wire.update();
+            }
+            Some(Ask::State) => {}
+            Some(Ask::Key(k)) => remote = Some(k),
+            Some(Ask::Mode(m)) => app.select(m),
+            Some(Ask::Settings(s)) => {
+                app.set_settings(s);
+                apply_backlight(&app.s);
+                save = true;
+            }
+        }
+        told = false;
+        redraw = !matches!(ask, Some(Ask::State));
+        if redraw {
+            idle = 0;
         }
     }
 }

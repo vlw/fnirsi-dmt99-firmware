@@ -46,6 +46,10 @@ pub enum Key {
     Back,
 }
 
+/// The keys by their number in the module's protocol.
+pub const KEYS: [Key; 9] =
+    [Key::Up, Key::UpLong, Key::Down, Key::Left, Key::LeftLong, Key::Right, Key::RightLong, Key::Ok, Key::Back];
+
 #[derive(Clone, Copy, Default)]
 pub struct Inputs {
     pub battery_mv: u32,
@@ -380,16 +384,56 @@ impl App {
         }
         let was_paused = self.paused();
         self.cable = on;
-        self.screen = Screen::Measure;
-        self.game = None;
-        self.about = false;
-        self.confirm = None;
+        self.close();
         if on {
             self.log.stop();
         } else if was_paused {
             self.set_mode(self.mode()); // start over, as the stock firmware does
         }
         true
+    }
+
+    /// Back to the reading from wherever the user is.
+    fn close(&mut self) {
+        self.screen = Screen::Measure;
+        self.game = None;
+        self.about = false;
+        self.confirm = None;
+    }
+
+    /// Straight to a mode, without going through the others. Refused with the cable in if the mode is for live circuits.
+    pub fn select(&mut self, m: Mode) {
+        if self.cable && !m.without_power() {
+            return;
+        }
+        self.close();
+        if m != self.mode() {
+            self.set_mode(m);
+        }
+    }
+
+    /// All settings at once; the mode has `select`, and the interval of a running recording stays.
+    pub fn set_settings(&mut self, s: Settings) {
+        let log_step = if self.log.recording() { self.s.log_step } else { s.log_step };
+        self.s = Settings { mode: self.s.mode, log_step, ..s };
+    }
+
+    /// What is on screen, for the PC: screen, its selected row, dialog (1 about, 2 a question with "no" selected, 3 with
+    /// "yes"), mode, flags (hold, REL, recording, cable), the settings.
+    pub fn state(&self) -> [u8; 13] {
+        let row = match self.screen {
+            Screen::Measure => 0,
+            Screen::Menu => self.sel,
+            Screen::Games | Screen::Play => self.game_sel,
+            Screen::Level => self.level_sel,
+            Screen::Log => self.log_sel,
+        };
+        let dialog = if self.about { 1 } else { self.confirm.map_or(0, |b| 2 + b) };
+        let flags = self.hold as u8 | (self.rel.is_some() as u8) << 1 | (self.log.recording() as u8) << 2 | (self.cable as u8) << 3;
+        let mut b = [0; 13];
+        b[..5].copy_from_slice(&[self.screen as u8, row, dialog, self.mode() as u8, flags]);
+        b[5..].copy_from_slice(&self.s.to_bytes());
+        b
     }
 
     pub fn cable(&self) -> bool {
@@ -677,6 +721,11 @@ impl App {
         let same_strip = n == old_n && group_of(m) == old_group;
         self.anim = if same_strip && i != old_i { ANIM_STEPS } else { 0 };
         self.anim_from = old_i;
+        match m {
+            Mode::DcV | Mode::AcV => self.last_v = m,
+            Mode::DcMa | Mode::AcMa | Mode::DcA | Mode::AcA => self.last_i = m,
+            _ => {}
+        }
     }
 
     /// The strip under the reading: modes of the current key, how many, and the selected slot.
@@ -749,11 +798,6 @@ impl App {
                 self.sel = 0;
                 self.top = 0;
             }
-        }
-        match self.mode() {
-            v @ (Mode::DcV | Mode::AcV) => self.last_v = v,
-            i @ (Mode::DcMa | Mode::AcMa | Mode::DcA | Mode::AcA) => self.last_i = i,
-            _ => {}
         }
         true
     }
@@ -1791,6 +1835,51 @@ mod tests {
         // settings saved by v1.2.0 (bit 7 unused) keep the range bar on
         assert_eq!(Settings::from_bytes(&Settings::default().to_bytes()).map(|s| s.range_bar), Some(true));
         assert_eq!(Settings::default().to_bytes()[5] & 0x80, 0);
+    }
+
+    #[test]
+    fn control_from_the_pc() {
+        let mut a = App::new(Settings::default());
+        // every mode directly, from a menu too, with the command for the chip
+        for m in MODES {
+            a.key(Key::Back);
+            a.take_command();
+            let same = a.mode() == m;
+            a.select(m);
+            assert_eq!((a.mode(), a.state()[0], a.state()[3]), (m, 0, m as u8));
+            assert_eq!(a.take_command(), (!same).then(|| m.command()));
+        }
+        // the voltage key returns to the variant chosen from the PC
+        a.select(Mode::AcV);
+        a.select(Mode::Temp);
+        a.key(Key::Right);
+        assert_eq!(a.mode(), Mode::AcV);
+        // settings: all but the mode
+        let mut s = Settings { brightness: 1, english: true, volume: 1, auto_off: 3, ..Settings::default() };
+        a.set_settings(s);
+        s.mode = a.s.mode;
+        assert_eq!(a.s, s);
+        assert_eq!(Settings::from_bytes(a.state()[5..].try_into().unwrap()), Some(s));
+        // every menu row and the dialogs show in the state
+        a.key(Key::Back);
+        for row in 0..ITEMS {
+            assert_eq!(a.state()[..3], [1, row, 0]);
+            a.key(Key::Down);
+        }
+        for _ in 0..12 {
+            a.key(Key::Down);
+        }
+        a.key(Key::Ok);
+        assert_eq!(a.state()[..3], [1, 12, 2]);
+        a.key(Key::Right);
+        assert_eq!(a.state()[2], 3);
+        a.key(Key::Back);
+        assert_eq!(a.state()[2], 0);
+        // the cable keeps live circuits off
+        a.set_cable(true);
+        a.select(Mode::Temp);
+        a.select(Mode::AcV);
+        assert_eq!((a.mode(), a.state()[4] & 8), (Mode::Temp, 8));
     }
 
     #[test]

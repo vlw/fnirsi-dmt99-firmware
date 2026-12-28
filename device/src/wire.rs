@@ -5,12 +5,28 @@
 //!   B size(4)       -> status; 0: the meter stops measuring and takes an image
 //!   W offset(4) data -> status, bytes stored so far (4)
 //!   E               -> status; 0: the image is whole and gets installed now
+//!   S               -> the state: `App::state`, battery in mV (2)
+//!   K number key    -> the state after pressing a key; a repeated number is the same press asked about again, until an S
+//!   M mode          -> the state after choosing a mode
+//!   V settings(8)   -> the state after replacing the settings
+//!                      an empty answer to K, M, V: there is no such key, mode or setting
 //! Unasked, after every message of the measurement chip: R mode, the bytes of the message as they came. FF bytes go ahead
 //! of it: the module's receiver sleeps in between, the first edge starts it, and it may miss a few of them.
 //! Nobody asks for ten seconds during an update: the meter forgets it and starts afresh.
 use crate::early::{self, BEGUN, MAX_IMAGE, READY, STAGE, STAGE_STATE};
 use crate::hw::{flash, lcd, log_flash, meter_uart, module_uart, rd, timer};
 use crate::link::crc_step;
+use ui::app::{Key, Settings, KEYS};
+use ui::meter::Mode;
+
+/// What the main loop has to do for the PC; all but `Update` end with `Wire::state`.
+pub enum Ask {
+    Update,
+    State,
+    Key(Key),
+    Mode(Mode),
+    Settings(Settings),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
@@ -42,6 +58,9 @@ pub struct Wire {
     count: usize,
     fresh: bool,
     tail: u32,
+    /// the command to answer with the state, the number of the last key
+    asked: u8,
+    press: Option<u8>,
 }
 
 fn word(b: &[u8]) -> u32 {
@@ -63,7 +82,7 @@ fn answer(cmd: u8, data: &[u8]) {
 
 impl Wire {
     pub const fn new() -> Self {
-        Wire { buf: [0; HEAD + 255 + 4], n: 0, at: 0, heard: [0; 1 + 32], count: 0, fresh: false, tail: 0 }
+        Wire { buf: [0; HEAD + 255 + 4], n: 0, at: 0, heard: [0; 1 + 32], count: 0, fresh: false, tail: 0, asked: 0, press: None }
     }
 
     /// A byte from the measurement chip.
@@ -113,25 +132,54 @@ impl Wire {
         });
     }
 
-    /// While measuring: answers questions; true when an update may begin. `ready` says whether the meter can take one.
-    pub fn poll(&mut self, ready: impl Fn() -> Status) -> bool {
-        let mut begin = false;
+    pub fn state(&mut self, state: [u8; 13], battery_mv: u32) {
+        let mut a = [0; 15];
+        a[..13].copy_from_slice(&state);
+        a[13..].copy_from_slice(&(battery_mv as u16).to_le_bytes());
+        answer(self.asked, &a);
+    }
+
+    /// While measuring. `ready` says whether the meter can take an update.
+    pub fn poll(&mut self, ready: impl Fn() -> Status) -> Option<Ask> {
+        let (mut ask, mut press, mut asked) = (None, self.press, self.asked);
         self.requests(|cmd, d| match cmd {
             b'I' => answer(cmd, ui::app::VERSION.as_bytes()),
             b'B' => {
                 let size = word(d);
                 let s = if d.len() != 4 || size % 4 != 0 || !(0x1000..=MAX_IMAGE).contains(&size) { Status::Size } else { ready() };
-                begin = s == Status::Ok;
-                if begin {
+                if s == Status::Ok {
+                    ask = Some(Ask::Update);
                     meter_uart::stop(); // writing the flash would garble it
                     note(0, BEGUN);
                     note(1, size);
                 }
                 answer(cmd, &[s as u8]);
             }
+            // one at a time: the module repeats what stays without an answer
+            b'S' | b'K' | b'M' | b'V' if ask.is_none() => {
+                asked = cmd;
+                ask = match (cmd, d) {
+                    (b'S', _) => {
+                        press = None;
+                        Some(Ask::State)
+                    }
+                    (b'K', &[n, _]) if press == Some(n) => Some(Ask::State),
+                    (b'K', &[n, k]) => {
+                        press = Some(n);
+                        KEYS.get(k as usize).map(|k| Ask::Key(*k))
+                    }
+                    (b'M', &[id]) => Mode::from_id(id).map(Ask::Mode),
+                    (b'V', _) => d.try_into().ok().and_then(Settings::from_bytes).map(Ask::Settings),
+                    _ => None,
+                };
+                if ask.is_none() {
+                    answer(cmd, &[]);
+                }
+            }
             _ => {}
         });
-        begin
+        (self.press, self.asked) = (press, asked);
+        ask
     }
 
     /// Take the image, then install it or go back to the present firmware; either way it starts afresh.
