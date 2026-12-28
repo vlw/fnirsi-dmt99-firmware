@@ -14,6 +14,12 @@ SECTIONS
     KEEP(*(.text.header))
     *(.text.early.code .text.early.data)
     _early_end = .;
+    *(.text.update)
+    . = ALIGN(4);
+    _install = .;
+    KEEP(*(.text.update_ram))
+    . = ALIGN(4);
+    _install_end = .;
     *(.text .text.*)
   } > FLASH
 
@@ -47,3 +53,4 @@ SECTIONS
 ASSERT(_start == 0x6400, "image must start at the application origin 0x6400");
 ASSERT(_ebss + 4096 <= _stack_top, "less than 4 KiB left for the stack");
 ASSERT(_early_end <= 0x6400 + 0x1000, "the image check must fit in the first 4 KB block");
+ASSERT(_install_end <= 0x6400 + 0x2000, "an update replaces the code that installs it last, so it must lie near the start");

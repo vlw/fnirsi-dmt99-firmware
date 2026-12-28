@@ -10,6 +10,7 @@ mod link;
 mod timing;
 mod trace;
 mod usb;
+mod wire;
 
 use core::fmt::Write;
 use hw::*;
@@ -17,6 +18,7 @@ use link::Link;
 use ui::app::{App, Inputs, Settings, Sound};
 use ui::meter::{Frame, Stream};
 use ui::app::{battery_percent, CAROUSEL_ROWS, READING_ROWS, STATUS_ROWS};
+use wire::{Status, Wire};
 
 core::arch::global_asm!(
     r#"
@@ -151,6 +153,7 @@ extern "C" fn main() -> ! {
     lcd::init();
     battery::init();
     meter_uart::init();
+    module_uart::init();
     timer::init();
     if !settings.quiet_switch {
         buzzer::off();
@@ -161,6 +164,7 @@ extern "C" fn main() -> ! {
     app.log.attach(&log_flash::Log);
     app.set_cable(inp.charging);
     let mut link = Link::new();
+    let mut wire = Wire::new();
     redraw_rows(&app, &inp, (0, ui::H));
     apply_backlight(&app.s);
 
@@ -304,5 +308,20 @@ extern "C" fn main() -> ! {
             }
         }
         link.set(app.cable()); // after drawing: it takes a moment
+        if wire.poll(|| {
+            if app.log.recording() || app.log.used() as u32 * ui::log::PAGE as u32 * 4 > wire::FREE_FOR_RECORDINGS {
+                Status::Recordings
+            } else if battery::millivolts() < 3600 && !battery::charging() {
+                Status::Battery
+            } else {
+                Status::Ok
+            }
+        }) {
+            app.log.flush(&mut log_flash::Log);
+            settings_flash::save(&app.s.to_bytes());
+            link.set(false);
+            apply_sound(&mut sound, Sound::Mask, 0);
+            wire.update();
+        }
     }
 }

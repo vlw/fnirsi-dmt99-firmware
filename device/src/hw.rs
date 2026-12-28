@@ -376,49 +376,112 @@ pub mod timer {
     }
 }
 
-pub mod meter_uart {
-    //! USART1 (PA9 TX, PA10 RX) at 9600 8N1 to the measurement chip; RX lands in a DMA ring
-    //! (DMA1 channel 5, circular), so the main loop can poll without interrupts.
-    use super::*;
+/// A serial port whose input lands in a DMA ring (circular), so the main loop can poll without interrupts.
+pub struct Uart<const USART: u32, const CHANNEL: u32, const N: usize> {
+    ring: [u8; N],
+    tail: usize,
+}
 
-    const USART1: u32 = 0x4001_3800;
-    const DMA1_CH5: u32 = 0x4002_0058; // CFGR, CNTR +4, PADDR +8, MADDR +0xC
-    const RING: usize = 128;
-    static mut RX: [u8; RING] = [0; RING];
-    static mut TAIL: usize = 0;
-
-    pub fn init() {
-        modify(RCC + 0x14, 0, 1); // DMA1 clock
-        modify(RCC_APB2PCENR, 0, 1 << 14 | 1 << 2); // USART1, GPIOA
-        pin_mode(GPIOA, 9, AF_PP);
-        pin_mode(GPIOA, 10, IN_FLOAT);
-        wr(USART1 + 0x08, 15_000); // 144 MHz / 9600
-        wr(USART1 + 0x14, 1 << 6); // DMAR
-        wr(DMA1_CH5, 0);
-        wr(DMA1_CH5 + 0x04, RING as u32);
-        wr(DMA1_CH5 + 0x08, USART1 + 0x04);
-        wr(DMA1_CH5 + 0x0C, core::ptr::addr_of!(RX) as u32);
-        wr(DMA1_CH5, 2 << 12 | 1 << 7 | 1 << 5 | 1); // high priority, MINC, CIRC, EN
-        wr(USART1 + 0x0C, 1 << 13 | 1 << 3 | 1 << 2); // UE, TE, RE
+impl<const USART: u32, const CHANNEL: u32, const N: usize> Uart<USART, CHANNEL, N> {
+    pub const fn new() -> Self {
+        Uart { ring: [0; N], tail: 0 }
     }
 
-    pub fn send(bytes: &[u8]) {
+    /// 8N1; clocks and pins are the caller's.
+    pub fn start(&mut self, divisor: u32) {
+        modify(RCC + 0x14, 0, 1); // DMA1 clock
+        wr(USART + 0x08, divisor);
+        wr(USART + 0x14, 1 << 6); // DMAR
+        // channel: CFGR, CNTR +4, PADDR +8, MADDR +0xC
+        wr(CHANNEL, 0);
+        wr(CHANNEL + 0x04, N as u32);
+        wr(CHANNEL + 0x08, USART + 0x04);
+        wr(CHANNEL + 0x0C, core::ptr::addr_of!(self.ring) as u32);
+        wr(CHANNEL, 2 << 12 | 1 << 7 | 1 << 5 | 1); // high priority, MINC, CIRC, EN
+        wr(USART + 0x0C, 1 << 13 | 1 << 3 | 1 << 2); // UE, TE, RE
+        self.tail = 0;
+    }
+
+    /// Stop writing into memory.
+    pub fn stop(&self) {
+        wr(CHANNEL, 0);
+    }
+
+    pub fn send(&self, bytes: &[u8]) {
         for &b in bytes {
-            while rd(USART1) & (1 << 7) == 0 {}
-            wr(USART1 + 0x04, b as u32);
+            while rd(USART) & (1 << 7) == 0 {}
+            wr(USART + 0x04, b as u32);
         }
-        while rd(USART1) & (1 << 6) == 0 {}
+        while rd(USART) & (1 << 6) == 0 {}
     }
 
     /// Bytes received since the last call.
-    pub fn drain(mut f: impl FnMut(u8)) {
-        // SAFETY: single-threaded; the DMA only writes RX, we only read behind its write index.
-        let (rx, tail) = unsafe { (&*core::ptr::addr_of!(RX), &mut *core::ptr::addr_of_mut!(TAIL)) };
-        let head = (RING - rd(DMA1_CH5 + 0x04) as usize) % RING;
-        while *tail != head {
-            f(unsafe { core::ptr::read_volatile(&rx[*tail]) });
-            *tail = (*tail + 1) % RING;
+    pub fn drain(&mut self, mut f: impl FnMut(u8)) {
+        let head = (N - rd(CHANNEL + 0x04) as usize) % N;
+        while self.tail != head {
+            // SAFETY: the DMA only writes the ring; we only read behind its write index.
+            f(unsafe { core::ptr::addr_of!(self.ring[self.tail]).read_volatile() });
+            self.tail = (self.tail + 1) % N;
         }
+    }
+}
+
+pub mod meter_uart {
+    //! USART1 (PA9 TX, PA10 RX) at 9600 8N1 to the measurement chip, DMA1 channel 5.
+    use super::*;
+
+    static mut PORT: Uart<0x4001_3800, 0x4002_0058, 128> = Uart::new();
+
+    fn port() -> &'static mut Uart<0x4001_3800, 0x4002_0058, 128> {
+        // SAFETY: single-threaded, no interrupts; every use ends before the next one starts.
+        unsafe { &mut *core::ptr::addr_of_mut!(PORT) }
+    }
+
+    pub fn init() {
+        modify(RCC_APB2PCENR, 0, 1 << 14 | 1 << 2); // USART1, GPIOA
+        pin_mode(GPIOA, 9, AF_PP);
+        pin_mode(GPIOA, 10, IN_FLOAT);
+        port().start(15_000); // 144 MHz / 9600
+    }
+    pub fn stop() {
+        port().stop();
+    }
+    pub fn send(bytes: &[u8]) {
+        port().send(bytes);
+    }
+    pub fn drain(f: impl FnMut(u8)) {
+        port().drain(f);
+    }
+}
+
+pub mod module_uart {
+    //! USART3 at 460800 8N1 on the debug connector (TX PA13, RX PA14), DMA1 channel 3: the Bluetooth module.
+    use super::*;
+
+    const AFIO_PCFR1: u32 = 0x4001_0004;
+    static mut PORT: Uart<0x4000_4800, 0x4002_0030, 256> = Uart::new();
+
+    fn port() -> &'static mut Uart<0x4000_4800, 0x4002_0030, 256> {
+        // SAFETY: as above.
+        unsafe { &mut *core::ptr::addr_of_mut!(PORT) }
+    }
+
+    pub fn init() {
+        modify(RCC_APB1PCENR, 0, 1 << 18);
+        modify(AFIO_PCFR1, 7 << 24 | 3 << 4, 4 << 24 | 2 << 4); // debug port off, USART3 on PA13 and PA14
+        wr(GPIOA + BSHR, 1 << 14);
+        pin_mode(GPIOA, 14, IN_PULL); // up: quiet when no module is there
+        pin_mode(GPIOA, 13, AF_PP);
+        port().start(156); // 72 MHz / 460800
+    }
+    pub fn stop() {
+        port().stop();
+    }
+    pub fn send(bytes: &[u8]) {
+        port().send(bytes);
+    }
+    pub fn drain(f: impl FnMut(u8)) {
+        port().drain(f);
     }
 }
 
@@ -432,13 +495,18 @@ pub mod flash {
     const CTLR: u32 = FLASH + 0x10;
     const ADDR: u32 = FLASH + 0x14;
     const MODEKEYR: u32 = FLASH + 0x24;
+    /// what an erased word reads as
+    pub const BLANK: u32 = 0xE339_E339;
 
+    // Everything is inlined: `early::install` runs from RAM and may not call into the flash it replaces.
+    #[inline(always)]
     fn wait() {
         while rd(STATR) & 1 != 0 {}
     }
 
     /// Run `f` with the flash writable. The bus clock is halved meanwhile, so a byte arriving from
     /// the measurement chip at that moment is garbled.
+    #[inline(always)]
     pub fn unlocked(f: impl FnOnce()) {
         let cfgr = rd(RCC_CFGR0);
         modify(RCC_CFGR0, 0, 0x80); // HCLK = SYSCLK/2: required for flash writes above 120 MHz
@@ -450,8 +518,10 @@ pub mod flash {
         wr(RCC_CFGR0, (rd(RCC_CFGR0) & !0xF0) | (cfgr & 0xF0));
     }
 
-    /// Erase 256 bytes (fast erase); only as the first operation inside `unlocked`.
+    /// Erase 256 bytes (fast erase).
+    #[inline(always)]
     pub fn erase_page(a: u32) {
+        wait();
         wr(MODEKEYR, 0x4567_0123);
         wr(MODEKEYR, 0xCDEF_89AB);
         modify(CTLR, 0, 1 << 17);
@@ -463,6 +533,7 @@ pub mod flash {
     }
 
     /// Erase 4 KB (standard erase).
+    #[inline(always)]
     pub fn erase_sector(a: u32) {
         wait();
         modify(CTLR, 0, 2);
@@ -472,6 +543,7 @@ pub mod flash {
         modify(CTLR, 2, 0);
     }
 
+    #[inline(always)]
     pub fn program(a: u32, v: u16) {
         wait();
         modify(CTLR, 0, 1); // PG
@@ -513,7 +585,7 @@ pub mod log_flash {
     /// Erase everything, last sector first: if the power goes, what is left still starts at START.
     pub fn erase() {
         for a in (START..END).step_by(SECTOR as usize).rev() {
-            if (a..a + SECTOR).step_by(4).any(|w| rd(w) != 0xE339_E339) {
+            if (a..a + SECTOR).step_by(4).any(|w| rd(w) != flash::BLANK) {
                 flash::unlocked(|| flash::erase_sector(a));
             }
             timer::now(); // keeps counting through a long erase

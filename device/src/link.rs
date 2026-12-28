@@ -25,7 +25,7 @@ pub struct Link {
     reading_at: u32,
 }
 
-fn crc_step(mut c: u32, b: u8) -> u32 {
+pub fn crc_step(mut c: u32, b: u8) -> u32 {
     c ^= b as u32;
     for _ in 0..8 {
         c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 };

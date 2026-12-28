@@ -2,15 +2,30 @@
 //! as garbage without noticing, so the image carries a CRC32 of itself. Everything needed to check it
 //! and to say so on screen is linked into the first block (`.text.early`): no other code or constants
 //! may be used here, which also rules out slices indexing, formatting and array literals.
-use crate::hw::{backlight, buzzer, clock, delay_ms, keys, lcd, power};
+use crate::hw::{backlight, buzzer, clock, delay_ms, flash, keys, lcd, power, rd};
 use crate::early_font::{LATIN, ROWS};
 use core::ptr::addr_of;
 
 extern "C" {
     /// first word after the image: its CRC32, appended by tools/seal.py
     static _image_end: u32;
+    /// `install`, as it lies in the flash
+    static _install: u32;
+    static _install_end: u32;
 }
 const IMAGE: u32 = 0x6400;
+
+/// A new image received over Bluetooth (wire.rs) waits here, in the upper part of the flash that recordings use.
+pub const STAGE: u32 = 0x0804_D000;
+/// The sector after it says how far things went: BEGUN, size of the image, READY.
+pub const STAGE_STATE: u32 = 0x0807_7000;
+pub const BEGUN: u32 = 0x4E55_4742;
+pub const READY: u32 = 0x5944_4552;
+/// The space between the bootloader and the settings the stock firmware leaves for an image.
+pub const MAX_IMAGE: u32 = 0x3_0000 - IMAGE;
+const _: () = assert!(STAGE + MAX_IMAGE <= STAGE_STATE);
+/// `install` runs here, above everything the firmware uses.
+const RAM_CODE: u32 = 0x2000_8000;
 
 #[link_section = ".text.early.data"]
 static FONT: [u8; (LATIN + 32) * ROWS] = crate::early_font::FONT;
@@ -58,6 +73,9 @@ extern "C" fn boot_check() {
     buzzer::hold(); // the measurement chip beeps as it powers up: mask it before anything slow
     clock::init();
     power::hold();
+    if rd(STAGE_STATE) != flash::BLANK {
+        finish_update(); // the power went while an update was being received or installed
+    }
     if !image_ok() {
         screen(&DAMAGED, &[]);
     }
@@ -66,9 +84,15 @@ extern "C" fn boot_check() {
 #[inline(never)]
 #[link_section = ".text.early.code"]
 fn image_ok() -> bool {
-    let end = addr_of!(_image_end) as u32;
+    sealed(IMAGE, addr_of!(_image_end) as u32)
+}
+
+/// Is the word at `end` the CRC32 of everything from `a` to it?
+#[inline(never)]
+#[link_section = ".text.early.code"]
+fn sealed(mut a: u32, end: u32) -> bool {
     let table = addr_of!(NIBBLES) as *const u32;
-    let (mut c, mut a) = (!0u32, IMAGE);
+    let mut c = !0u32;
     // SAFETY: reads our own flash; the table index is four bits.
     unsafe {
         while a < end {
@@ -82,6 +106,82 @@ fn image_ok() -> bool {
     }
 }
 
+/// Is a whole image waiting? Its size, or 0.
+#[link_section = ".text.update"]
+pub fn staged() -> u32 {
+    let size = rd(STAGE_STATE + 4);
+    let sane = size % 4 == 0 && size >= 0x1000 && size <= MAX_IMAGE;
+    if sane && rd(STAGE) & 0xFFFF == 0x006F && rd(STAGE + 0x38) == IMAGE && sealed(STAGE, STAGE + size - 4) { size } else { 0 }
+}
+
+/// Install the image that waits, if it is whole, clean its place and start the firmware afresh. No reset in between: on
+/// the battery the meter would switch off, as nothing would hold PC1.
+#[inline(never)]
+#[link_section = ".text.update"]
+pub fn finish_update() -> ! {
+    let size = if rd(STAGE_STATE + 8) == READY { staged() } else { 0 };
+    let (mut from, end, mut to) = (addr_of!(_install) as u32, addr_of!(_install_end) as u32, RAM_CODE);
+    // SAFETY: copies a position-independent function into unused RAM and calls it there.
+    unsafe {
+        while from < end {
+            (to as *mut u32).write_volatile(rd(from));
+            (from, to) = (from + 4, to + 4);
+        }
+        core::arch::asm!("fence.i");
+        core::mem::transmute::<usize, extern "C" fn(u32) -> !>(RAM_CODE as usize)(size)
+    }
+}
+
+/// Runs from RAM and calls nothing. The last pages go first, the start-up and this very code last (or not at all if they
+/// did not change). If the power goes, the next start carries on; if it goes in those last pages, only BOOT helps.
+#[no_mangle]
+#[link_section = ".text.update_ram"]
+extern "C" fn install(size: u32) -> ! {
+    const PAGE: u32 = 0x100;
+    let mut at = (size + PAGE - 1) & !(PAGE - 1);
+    while at != 0 {
+        at -= PAGE;
+        let (from, to) = (STAGE + at, 0x0800_0000 + IMAGE + at);
+        let mut tries = 3;
+        loop {
+            let mut same = true;
+            let mut i = 0;
+            while i < PAGE {
+                same &= at + i >= size || rd(from + i) == rd(to + i);
+                i += 4;
+            }
+            if same || tries == 0 {
+                break;
+            }
+            tries -= 1;
+            flash::unlocked(|| {
+                flash::erase_page(to);
+                let mut i = 0;
+                while i < PAGE && at + i < size {
+                    let w = rd(from + i);
+                    flash::program(to + i, w as u16);
+                    flash::program(to + i + 2, (w >> 16) as u16);
+                    i += 4;
+                }
+            });
+        }
+    }
+    // recordings expect their flash blank; the state goes last
+    let mut a = STAGE;
+    while a <= STAGE_STATE {
+        let mut i = 0;
+        while i < 0x1000 && rd(a + i) == flash::BLANK {
+            i += 4;
+        }
+        if i < 0x1000 {
+            flash::unlocked(|| flash::erase_sector(a));
+        }
+        a += 0x1000;
+    }
+    // SAFETY: the start of the firmware, where the bootloader jumps too.
+    unsafe { core::arch::asm!("fence.i", "jr {}", in(reg) IMAGE, options(noreturn)) }
+}
+
 /// Show `text`, then `note`, until the power key is pressed or five minutes pass; then switch off.
 #[inline(never)]
 #[link_section = ".text.early.code"]
@@ -89,6 +189,23 @@ pub fn screen(text: &[u8], note: &[u8]) -> ! {
     buzzer::off();
     keys::init();
     lcd::init();
+    print(text, note);
+    backlight::set(28);
+    let mut released = false;
+    for _ in 0..3000 {
+        delay_ms(100);
+        let down = keys::power_down();
+        released |= !down;
+        if released && down {
+            break;
+        }
+    }
+    power::off()
+}
+
+#[inline(never)]
+#[link_section = ".text.early.code"]
+pub fn print(text: &[u8], note: &[u8]) {
     let (mut x, mut y) = (0, 0);
     let mut high = false;
     for &b in text.iter().chain(note) {
@@ -118,17 +235,6 @@ pub fn screen(text: &[u8], note: &[u8]) -> ! {
         }
         x += 8;
     }
-    backlight::set(28);
-    let mut released = false;
-    for _ in 0..3000 {
-        delay_ms(100);
-        let down = keys::power_down();
-        released |= !down;
-        if released && down {
-            break;
-        }
-    }
-    power::off()
 }
 
 /// An exception: show its cause and address.
