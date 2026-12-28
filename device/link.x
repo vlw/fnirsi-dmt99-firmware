@@ -12,6 +12,8 @@ SECTIONS
 {
   .text : {
     KEEP(*(.text.header))
+    *(.text.early.code .text.early.data)
+    _early_end = .;
     *(.text .text.*)
   } > FLASH
 
@@ -27,6 +29,7 @@ SECTIONS
     _edata = .;
   } > RAM AT > FLASH
   _sidata = LOADADDR(.data);
+  _image_end = LOADADDR(.data) + SIZEOF(.data);
 
   .bss (NOLOAD) : ALIGN(4) {
     _sbss = .;
@@ -43,3 +46,4 @@ SECTIONS
 
 ASSERT(_start == 0x6400, "image must start at the application origin 0x6400");
 ASSERT(_ebss + 4096 <= _stack_top, "less than 4 KiB left for the stack");
+ASSERT(_early_end <= 0x6400 + 0x1000, "the image check must fit in the first 4 KB block");

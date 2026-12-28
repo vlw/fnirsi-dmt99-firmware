@@ -3,6 +3,7 @@
 //! backlight/volume) is read back from `App`.
 use crate::font_data::*;
 use crate::games::{self, Game};
+use crate::log::{Recorder, State, STEPS};
 use crate::meter::{group_of, Frame, Mode, Reading, GROUP_DOWN, MODES};
 use crate::{rgb, Canvas, Txt, BATT, BODY, HUGE, LARGE, SMALL, TITLE, W};
 use core::fmt::Write;
@@ -76,6 +77,8 @@ pub struct Settings {
     pub own_continuity: bool,
     /// the bar under the reading that shows how much of the range is used
     pub range_bar: bool,
+    /// recording interval, index into log::STEPS
+    pub log_step: u8,
 }
 
 pub const AUTO_OFF_MIN: [u32; 4] = [0, 5, 15, 30];
@@ -97,6 +100,7 @@ impl Default for Settings {
             own_ncv: false,
             own_continuity: false,
             range_bar: true,
+            log_step: 0,
         }
     }
 }
@@ -111,7 +115,7 @@ impl Settings {
             | (self.own_ncv as u8) << 5
             | (self.own_continuity as u8) << 6
             | (!self.range_bar as u8) << 7; // inverted: settings saved before this bit existed keep the bar
-        [FORMAT, self.brightness, self.auto_off, self.volume, self.mode, flags, 0, 0]
+        [FORMAT, self.brightness, self.auto_off, self.volume, self.mode, flags, self.log_step, 0]
     }
     pub fn from_bytes(b: &[u8; 8]) -> Option<Self> {
         let f = |bit: u8| b[5] >> bit & 1 != 0;
@@ -128,12 +132,14 @@ impl Settings {
             own_ncv: f(5),
             own_continuity: f(6),
             range_bar: !f(7),
+            log_step: b[6], // 0 in settings saved before recording existed
         };
         let ok = b[0] == FORMAT
             && (1..=5).contains(&s.brightness)
             && (s.auto_off as usize) < AUTO_OFF_MIN.len()
             && (1..=4).contains(&s.volume)
-            && (s.mode as usize) < MODES.len();
+            && (s.mode as usize) < MODES.len()
+            && (s.log_step as usize) < STEPS.len();
         ok.then_some(s)
     }
     pub fn auto_off_minutes(&self) -> u32 {
@@ -165,9 +171,11 @@ enum Screen {
     /// difficulty for the selected game
     Level,
     Play,
+    /// recording: start / stop, interval, room left, erase
+    Log,
 }
 
-const ITEMS: u8 = 14;
+const ITEMS: u8 = 15;
 const LABEL_X: i32 = 58;
 
 /// The control on the right of a menu row.
@@ -265,7 +273,20 @@ pub struct App {
     /// reset confirmation dialog: Some(selected button), 0 = Отмена, 1 = Да
     confirm: Option<u8>,
     unacked_frames: u8,
+    pub log: Recorder,
+    log_sel: u8,
+    /// when `live` arrived
+    live_at: u32,
+    /// recorded seconds shown on screen
+    shown_second: Option<u32>,
+    /// erasing the recordings was confirmed: the device does it after the next redraw
+    wipe: bool,
+    /// the cable is in: no measuring, as on the stock firmware
+    cable: bool,
 }
+
+/// 10 ms ticks after which a reading is too old to be recorded: the chip sends five a second.
+const STALE: u32 = 100;
 
 /// Display frames to wait for the chip's mode event before resending (it may still be booting).
 const ACK_FRAMES: u8 = 3;
@@ -314,6 +335,12 @@ impl App {
             now: 0,
             confirm: None,
             unacked_frames: 0,
+            log: Recorder::new(),
+            log_sel: 0,
+            live_at: 0,
+            shown_second: None,
+            wipe: false,
+            cable: false,
         }
     }
 
@@ -329,12 +356,52 @@ impl App {
     /// Advance time to `t` (10 ms ticks); returns true if the screen must be redrawn.
     pub fn tick(&mut self, t: u32) -> bool {
         self.now = t;
+        let fresh = t.wrapping_sub(self.live_at) < STALE;
+        let r = self.live.filter(|r| fresh && (!r.is_blank() || self.mode() == Mode::Ncv));
+        self.log.sample(t, self.mode(), r.as_ref());
         let dirty = match (self.screen, &mut self.game) {
             (Screen::Play, Some(g)) => g.tick(t),
             _ => false,
         };
         self.collect_result();
         dirty
+    }
+
+    /// The cable was plugged in or pulled out; returns true if the screen must be redrawn.
+    /// The probes stay connected to the measurement chip either way: this only stops their use.
+    pub fn set_cable(&mut self, on: bool) -> bool {
+        if on == self.cable {
+            return false;
+        }
+        self.cable = on;
+        self.screen = Screen::Measure;
+        self.game = None;
+        self.about = false;
+        self.confirm = None;
+        if on {
+            self.log.stop();
+        } else {
+            self.set_mode(self.mode()); // start over, as the stock firmware does
+        }
+        true
+    }
+
+    pub fn cable(&self) -> bool {
+        self.cable
+    }
+
+    /// The recording time or state on screen is out of date: (redraw everything, redraw the status bar).
+    pub fn log_changed(&mut self) -> (bool, bool) {
+        let now = self.log.recording().then(|| self.log.seconds(self.now));
+        let changed = now != self.shown_second;
+        let whole = self.shown_second.is_some() != now.is_some() || self.screen == Screen::Log;
+        self.shown_second = now;
+        (changed && whole && !self.in_game(), changed && !whole && !self.in_game())
+    }
+
+    /// The user confirmed erasing the recordings.
+    pub fn take_wipe(&mut self) -> bool {
+        core::mem::take(&mut self.wipe)
     }
 
     /// A game is on screen: arrows should act on press, without long-press variants.
@@ -365,6 +432,9 @@ impl App {
 
     /// Buzzer state for own NCV / continuity sounds at time `t10` (10 ms ticks).
     pub fn sound(&self, t10: u32) -> Sound {
+        if self.cable {
+            return Sound::Mask;
+        }
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.sound(t10);
         }
@@ -400,7 +470,7 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.screen == Screen::Measure && self.anim > 0
+        self.screen == Screen::Measure && self.anim > 0 && !self.cable
     }
 
     /// Advance the carousel animation by one frame (call every ~20 ms while `animating`).
@@ -408,8 +478,9 @@ impl App {
         self.anim = self.anim.saturating_sub(1);
     }
 
+    /// On a screen that changes settings.
     pub fn in_menu(&self) -> bool {
-        self.screen == Screen::Menu
+        matches!(self.screen, Screen::Menu | Screen::Log)
     }
 
     /// A frame from the measurement chip; returns true if the screen must be redrawn.
@@ -447,8 +518,10 @@ impl App {
                 }
                 false
             }
+            Frame::Display(_) if self.cable => false,
             Frame::Display(r) => {
                 self.live = Some(r);
+                self.live_at = self.now;
                 if self.hold || self.reading == Some(r) {
                     return false;
                 }
@@ -470,7 +543,11 @@ impl App {
 
     /// Handle a key; returns true if the screen must be redrawn.
     pub fn key(&mut self, k: Key) -> bool {
+        if self.cable {
+            return false;
+        }
         match self.screen {
+            Screen::Log => self.log_key(k),
             Screen::Measure => self.measure_key(k),
             Screen::Menu => self.menu_key(k),
             Screen::Games => self.games_key(k),
@@ -487,6 +564,42 @@ impl App {
                 dirty
             }
         }
+    }
+
+    fn log_key(&mut self, k: Key) -> bool {
+        if let Some(b) = self.confirm {
+            match k {
+                Key::Left | Key::LeftLong => self.confirm = Some(0),
+                Key::Right | Key::RightLong => self.confirm = Some(1),
+                Key::Ok => {
+                    self.wipe = b == 1;
+                    self.confirm = None;
+                }
+                Key::Back => self.confirm = None,
+                _ => return false,
+            }
+            return true;
+        }
+        let n = STEPS.len() as u8;
+        match (k, self.log_sel) {
+            (Key::Back, _) => self.screen = Screen::Menu,
+            // row 2 only shows the room left
+            (Key::Up | Key::UpLong, i) => self.log_sel = [3, 0, 1, 1][i as usize],
+            (Key::Down, i) => self.log_sel = [1, 3, 3, 0][i as usize],
+            (Key::Ok, 0) if self.log.recording() => self.log.stop(),
+            (Key::Ok, 0) => {
+                self.log.start(self.now, STEPS[self.s.log_step as usize]);
+                if self.log.recording() {
+                    self.screen = Screen::Measure;
+                }
+            }
+            (_, _) if self.log.recording() => return false,
+            (Key::Left, 1) => self.s.log_step = (self.s.log_step + n - 1) % n,
+            (Key::Right | Key::Ok, 1) => self.s.log_step = (self.s.log_step + 1) % n,
+            (Key::Ok, 3) if self.log.used() > 0 => self.confirm = Some(0),
+            _ => return false,
+        }
+        true
     }
 
     fn games_key(&mut self, k: Key) -> bool {
@@ -654,24 +767,28 @@ impl App {
             Key::RightLong => return self.menu_key(Key::Right),
             Key::Down => self.sel = (self.sel + 1) % ITEMS,
             Key::Left | Key::Right | Key::Ok => match self.sel {
-                0 if k != Key::Ok => s.brightness = step(s.brightness, 1, 5, k),
-                1 if k == Key::Left => s.auto_off = (s.auto_off + 3) % 4,
-                1 => s.auto_off = (s.auto_off + 1) % 4,
-                2 => s.off_beep = !s.off_beep,
-                3 => s.quiet_switch = !s.quiet_switch,
-                4 => s.own_ncv = !s.own_ncv,
-                5 => s.own_continuity = !s.own_continuity,
-                6 => s.remember_mode = !s.remember_mode,
-                7 if k != Key::Ok => s.volume = step(s.volume, 1, 4, k),
-                8 => s.range_bar = !s.range_bar,
-                9 => s.fahrenheit = !s.fahrenheit,
-                10 => s.english = !s.english,
-                11 if k == Key::Ok => self.confirm = Some(0), // ask first; "Отмена" preselected
-                12 if k == Key::Ok => {
+                0 if k == Key::Ok => {
+                    self.screen = Screen::Log;
+                    self.log_sel = 0;
+                }
+                1 if k != Key::Ok => s.brightness = step(s.brightness, 1, 5, k),
+                2 if k == Key::Left => s.auto_off = (s.auto_off + 3) % 4,
+                2 => s.auto_off = (s.auto_off + 1) % 4,
+                3 => s.off_beep = !s.off_beep,
+                4 => s.quiet_switch = !s.quiet_switch,
+                5 => s.own_ncv = !s.own_ncv,
+                6 => s.own_continuity = !s.own_continuity,
+                7 => s.remember_mode = !s.remember_mode,
+                8 if k != Key::Ok => s.volume = step(s.volume, 1, 4, k),
+                9 => s.range_bar = !s.range_bar,
+                10 => s.fahrenheit = !s.fahrenheit,
+                11 => s.english = !s.english,
+                12 if k == Key::Ok => self.confirm = Some(0), // ask first; "Отмена" preselected
+                13 if k == Key::Ok => {
                     self.screen = Screen::Games;
                     self.game_sel = 0;
                 }
-                13 if k == Key::Ok => self.about = true,
+                14 if k == Key::Ok => self.about = true,
                 _ => return false,
             },
         }
@@ -699,9 +816,13 @@ impl App {
             return g.draw(c, en, self.best[g.index()][g.level()]);
         }
         c.clear(BG);
+        if self.cable {
+            return self.cable_screen(c, inp);
+        }
         if c.y0 < STATUS_ROWS.1 {
             let title = match self.screen {
                 Screen::Menu => tr(en, "Настройки", "Settings"),
+                Screen::Log => tr(en, "Запись", "Recording"),
                 Screen::Games => tr(en, "Игры", "Games"),
                 Screen::Level => games::name(self.game_sel as usize, en),
                 _ => self.mode().name(en),
@@ -720,10 +841,21 @@ impl App {
             }
             Screen::Games | Screen::Play => self.games_list(c),
             Screen::Level => self.level_list(c),
+            Screen::Log => {
+                self.log_list(c);
+                if let Some(b) = self.confirm {
+                    let lines = [tr(en, "Все записи сотрутся", "All recordings will be"), tr(en, "без возврата.", "gone for good.")];
+                    confirm_dialog(c, b, en, tr(en, "Очистить?", "Erase?"), lines);
+                }
+            }
             Screen::Menu => {
                 self.menu(c);
                 if let Some(b) = self.confirm {
-                    confirm_dialog(c, b, self.s.english);
+                    let lines = [
+                        tr(en, "Все настройки вернутся", "All settings will return"),
+                        tr(en, "к значениям по умолчанию.", "to their defaults."),
+                    ];
+                    confirm_dialog(c, b, en, tr(en, "Сбросить?", "Reset?"), lines);
                 }
                 if self.about {
                     about_dialog(c, self.s.english);
@@ -737,13 +869,67 @@ impl App {
         let mut x = battery_icon(c, W - STATUS_MARGIN, STATUS_CY, inp) - STATUS_GAP;
         let icons = [
             (self.s.quiet_switch, IC_NOTIFICATIONS_OFF),
-            (self.hold && self.screen == Screen::Measure, IC_PAUSE),
+            // while recording the time needs this room; the card says HOLD too
+            (self.hold && self.screen == Screen::Measure && !self.log.recording(), IC_PAUSE),
         ];
         for (shown, icon) in icons {
             if shown {
                 x = status_icon(c, x, icon) - STATUS_GAP;
             }
         }
+        if self.log.recording() {
+            let t = clock_text(self.log.seconds(self.now));
+            c.text_right(&SMALL, x, status_baseline(), t.as_str(), ON_SURFACE);
+            c.round_rect(x - SMALL.width(t.as_str()) - 16, STATUS_CY - 5, 10, 10, 5, RED);
+        }
+    }
+
+    /// Shown instead of everything else while the cable is in.
+    fn cable_screen(&self, c: &mut Canvas, inp: &Inputs) {
+        let en = self.s.english;
+        c.text(&BODY, STATUS_MARGIN, status_baseline(), tr(en, "Кабель подключён", "Cable connected"), ON_SURFACE);
+        battery_icon(c, W - STATUS_MARGIN, STATUS_CY, inp);
+        c.round_rect(12, 36, W - 24, 192, 28, SURFACE);
+        c.text_mid(&TITLE, W / 2, 84, tr(en, "Измерения на паузе", "Measuring is stopped"), ON_SURFACE);
+        c.text_mid(&BODY, W / 2, 130, tr(en, "Снимите щупы с цепи", "Keep the probes off circuits"), RED);
+        c.text_mid(&SMALL, W / 2, 176, tr(en, "Записи скачивает программа на ПК", "A PC program reads the recordings"), ON_SURFACE_VAR);
+        c.text_mid(&SMALL, W / 2, 200, tr(en, "Выньте кабель, чтобы измерять", "Unplug the cable to measure"), ON_SURFACE_VAR);
+    }
+
+    fn log_list(&self, c: &mut Canvas) {
+        let en = self.s.english;
+        let step = STEPS[self.s.log_step as usize];
+        let mut v = Txt::<16>::new();
+        let label = match self.log.state {
+            State::Recording => {
+                v = clock_text(self.log.seconds(self.now));
+                tr(en, "Остановить", "Stop")
+            }
+            State::Failed => tr(en, "Начать: был сбой памяти", "Start: memory failed"),
+            _ if self.log.full() => tr(en, "Начать: память полна", "Start: memory is full"),
+            _ => tr(en, "Начать запись", "Start recording"),
+        };
+        let row = |c: &mut Canvas, i: u8, icon, label, v: &Txt<16>| self.row(c, 36 + i as i32 * 50, self.log_sel == i, icon, label, v.as_str());
+        row(c, 0, IC_HISTORY, label, &v);
+        let mut v = Txt::<16>::new();
+        let _ = match step {
+            20 => write!(v, "{}", tr(en, "0,2 с", "0.2 s")),
+            s if s < 6000 => write!(v, "{} {}", s / 100, tr(en, "с", "s")),
+            s => write!(v, "{} {}", s / 6000, tr(en, "мин", "min")),
+        };
+        row(c, 1, IC_TIMER, tr(en, "Интервал", "Interval"), &v);
+        let mut v = Txt::<16>::new();
+        let m = self.log.free_minutes(step);
+        let _ = match m {
+            0..=59 => write!(v, "{m} {}", tr(en, "мин", "min")),
+            60..=599 => write!(v, "{} {} {} {}", m / 60, tr(en, "ч", "h"), m % 60, tr(en, "мин", "min")),
+            600..=2879 => write!(v, "{} {}", m / 60, tr(en, "ч", "h")),
+            _ => write!(v, "{} {}", m / 1440, tr(en, "дн.", "days")),
+        };
+        row(c, 2, IC_LINEAR_SCALE, tr(en, "Хватит на", "Room for"), &v);
+        let mut v = Txt::<16>::new();
+        let _ = if self.wipe { write!(v, "…") } else { write!(v, "{} %", self.log.used_percent()) };
+        row(c, 3, IC_RESTART_ALT, tr(en, "Очистить память", "Erase memory"), &v);
     }
 
     fn measure(&self, c: &mut Canvas, value: &mut Option<Value>) {
@@ -882,24 +1068,25 @@ impl App {
             Control::Text(v)
         };
         match i {
-            0 => (IC_BRIGHTNESS_6, tr(en, "Яркость", "Brightness"), Control::Slider(s.brightness, 5)),
-            1 => {
+            0 => ("", tr(en, "Запись", "Recording"), text("›")),
+            1 => (IC_BRIGHTNESS_6, tr(en, "Яркость", "Brightness"), Control::Slider(s.brightness, 5)),
+            2 => {
                 let m = s.auto_off_minutes();
                 let mut v = Txt::<16>::new();
                 let _ = if m == 0 { write!(v, "{}", tr(en, "Выкл", "Off")) } else { write!(v, "{m} {}", tr(en, "мин", "min")) };
                 (IC_TIMER, tr(en, "Автовыключение", "Auto power-off"), Control::Text(v))
             }
-            2 => (IC_POWER_SETTINGS_NEW, tr(en, "Звук выключения", "Power-off beep"), Control::Switch(s.off_beep)),
-            3 => (IC_NOTIFICATIONS_OFF, tr(en, "Тихая смена", "Quiet switching"), Control::Switch(s.quiet_switch)),
-            4 => (IC_SENSORS, tr(en, "Свой звук NCV", "Own NCV sound"), Control::Switch(s.own_ncv)),
-            5 => (IC_CABLE, tr(en, "Своя прозвонка", "Own continuity"), Control::Switch(s.own_continuity)),
-            6 => (IC_HISTORY, tr(en, "Помнить режим", "Remember mode"), Control::Switch(s.remember_mode)),
-            7 => (IC_VOLUME_UP, tr(en, "Громкость", "Volume"), Control::Slider(s.volume, 4)),
-            8 => (IC_LINEAR_SCALE, tr(en, "Полоса диапазона", "Range bar"), Control::Switch(s.range_bar)),
-            9 => (IC_THERMOSTAT, tr(en, "Температура", "Temperature"), text(if s.fahrenheit { "°F" } else { "°C" })),
-            10 => (IC_LANGUAGE, tr(en, "Язык", "Language"), text(tr(en, "Русский", "English"))),
-            11 => (IC_RESTART_ALT, tr(en, "Сброс настроек", "Reset settings"), text("OK")),
-            12 => (IC_SPORTS_ESPORTS, tr(en, "Игры", "Games"), text("›")),
+            3 => (IC_POWER_SETTINGS_NEW, tr(en, "Звук выключения", "Power-off beep"), Control::Switch(s.off_beep)),
+            4 => (IC_NOTIFICATIONS_OFF, tr(en, "Тихая смена", "Quiet switching"), Control::Switch(s.quiet_switch)),
+            5 => (IC_SENSORS, tr(en, "Свой звук NCV", "Own NCV sound"), Control::Switch(s.own_ncv)),
+            6 => (IC_CABLE, tr(en, "Своя прозвонка", "Own continuity"), Control::Switch(s.own_continuity)),
+            7 => (IC_HISTORY, tr(en, "Помнить режим", "Remember mode"), Control::Switch(s.remember_mode)),
+            8 => (IC_VOLUME_UP, tr(en, "Громкость", "Volume"), Control::Slider(s.volume, 4)),
+            9 => (IC_LINEAR_SCALE, tr(en, "Полоса диапазона", "Range bar"), Control::Switch(s.range_bar)),
+            10 => (IC_THERMOSTAT, tr(en, "Температура", "Temperature"), text(if s.fahrenheit { "°F" } else { "°C" })),
+            11 => (IC_LANGUAGE, tr(en, "Язык", "Language"), text(tr(en, "Русский", "English"))),
+            12 => (IC_RESTART_ALT, tr(en, "Сброс настроек", "Reset settings"), text("OK")),
+            13 => (IC_SPORTS_ESPORTS, tr(en, "Игры", "Games"), text("›")),
             _ => {
                 let mut v = Txt::<16>::new();
                 let _ = write!(v, "v{VERSION}");
@@ -960,6 +1147,9 @@ impl App {
             let (bg, fg) = if sel { (PRIMARY_CONT, ON_PRIMARY_CONT) } else { (SURFACE, ON_SURFACE) };
             c.round_rect(12, y, W - 24, 46, 16, bg);
             let (icon, label, ctl) = self.item(i);
+            if icon.is_empty() {
+                c.round_rect(30, y + 16, 14, 14, 7, RED); // the record dot
+            }
             c.text(&ICON, 26, y + 34, icon, if sel { ON_PRIMARY_CONT } else { ON_SURFACE_VAR });
             c.text(&BODY, LABEL_X, y + 30, label, fg);
             let rx = W - 28;
@@ -977,15 +1167,22 @@ impl App {
     }
 }
 
-/// Material 3 dialog over a dimmed screen: "Сбросить настройки?" with Отмена / Да.
-fn confirm_dialog(c: &mut Canvas, sel: u8, en: bool) {
+/// h:mm:ss
+fn clock_text(s: u32) -> Txt<16> {
+    let mut v = Txt::<16>::new();
+    let _ = write!(v, "{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    v
+}
+
+/// Material 3 dialog over a dimmed screen: a question with Отмена / Да.
+fn confirm_dialog(c: &mut Canvas, sel: u8, en: bool, title: &str, lines: [&str; 2]) {
     c.dim(150);
     let (x, y, w, h) = (28, 46, W - 56, 152);
     c.round_rect(x, y, w, h, 28, SURFACE_HI);
     c.text(&ICON, x + 24, y + 40, IC_RESTART_ALT, PRIMARY);
-    c.text(&TITLE, x + 56, y + 38, tr(en, "Сбросить?", "Reset?"), ON_SURFACE);
-    c.text(&SMALL, x + 24, y + 70, tr(en, "Все настройки вернутся", "All settings will return"), ON_SURFACE_VAR);
-    c.text(&SMALL, x + 24, y + 88, tr(en, "к значениям по умолчанию.", "to their defaults."), ON_SURFACE_VAR);
+    c.text(&TITLE, x + 56, y + 38, title, ON_SURFACE);
+    c.text(&SMALL, x + 24, y + 70, lines[0], ON_SURFACE_VAR);
+    c.text(&SMALL, x + 24, y + 88, lines[1], ON_SURFACE_VAR);
     for (i, label) in [tr(en, "Отмена", "Cancel"), tr(en, "Да", "Yes")].iter().enumerate() {
         let bw = 100;
         let bx = x + w - 24 - bw * (2 - i as i32) - 8 * (1 - i as i32);
@@ -1309,10 +1506,106 @@ mod tests {
     }
 
     #[test]
+    fn cable_stops_measuring() {
+        let volt = |n| Frame::Display(Reading { symbols: [1, 2, 3, n], decimal_after: 2, unit: 6, ..Reading::default() });
+        let mut a = App::new(Settings { mode: 1, own_continuity: true, ..Settings::default() });
+        a.take_command();
+        a.on_frame(Frame::Event(Mode::DcV as u8));
+        assert!(a.on_frame(volt(1)));
+        a.key(Key::Back); // in the menu when the cable goes in
+        assert!(a.set_cable(true));
+        assert!(!a.set_cable(true));
+        assert!(!a.in_menu());
+        assert_eq!((a.take_command(), a.sound(0)), (None, Sound::Mask));
+        assert!(!a.on_frame(volt(2)), "readings must not be shown");
+        assert!(!a.key(Key::Right) && !a.key(Key::Back));
+        assert_eq!(a.mode(), Mode::DcV);
+        assert!(a.set_cable(false));
+        assert_eq!(a.reading, None);
+        assert_eq!(a.take_command(), Some(Mode::DcV.command())); // same mode again
+        a.on_frame(Frame::Event(Mode::DcV as u8));
+        assert!(a.on_frame(volt(3)));
+    }
+
+    /// Erased words, enough for `pages`.
+    struct Mem(std::vec::Vec<u32>);
+    impl crate::log::Store for Mem {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&self, i: usize) -> u32 {
+            self.0[i]
+        }
+        fn write(&mut self, i: usize, w: u32) -> bool {
+            self.0[i] = w;
+            true
+        }
+    }
+
+    #[test]
+    fn recording_from_the_menu() {
+        let mut m = Mem(std::vec![!0; 64 * 10]);
+        let mut a = App::new(Settings { mode: 1, ..Settings::default() });
+        a.log.attach(&m);
+        a.on_frame(Frame::Event(Mode::DcV as u8));
+        for k in [Key::Back, Key::Ok, Key::Down, Key::Left, Key::Up] {
+            assert!(a.key(k)); // menu, "Запись", interval: one back is 0.2 s
+        }
+        assert_eq!(STEPS[a.s.log_step as usize], 20);
+        a.tick(500);
+        a.key(Key::Ok);
+        assert!(a.log.recording() && a.screen == Screen::Measure);
+        let v = Reading { symbols: [1, 2, 3, 4], decimal_after: 2, unit: 6, ..Reading::default() };
+        a.tick(501); // nothing received yet
+        a.key(Key::Up); // HOLD freezes the screen, not the recording
+        a.on_frame(Frame::Display(v));
+        for t in [520, 540, 599, 700] {
+            a.tick(t); // the reading of 501 is too old at 700
+            a.log.flush(&mut m);
+        }
+        let p = crate::log::pack(&v);
+        assert_eq!(m.0[4..15], [1 << 30, p, p, p, p, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30]);
+        assert_eq!(a.log_changed(), (true, false));
+        assert_eq!(a.log_changed(), (false, false));
+        a.tick(800);
+        assert_eq!(a.log_changed(), (false, true));
+        a.set_cable(true);
+        assert!(!a.log.recording());
+        a.set_cable(false);
+        for k in [Key::Back, Key::Ok, Key::Up, Key::Ok, Key::Ok] {
+            a.key(k); // "Очистить память", "Отмена" is preselected
+        }
+        assert!(!a.take_wipe());
+        for k in [Key::Ok, Key::Right, Key::Ok] {
+            a.key(k);
+        }
+        assert!(a.take_wipe() && !a.take_wipe());
+    }
+
+    #[test]
+    fn log_rows_fit() {
+        for label in ["Начать: был сбой памяти", "Начать: память полна", "Start: memory is full"] {
+            assert!(LABEL_X + BODY.width(label) <= W - 28, "{label}");
+        }
+        for t in ["Измерения на паузе", "Measuring is stopped"] {
+            assert!(TITLE.width(t) <= W - 48, "{t}");
+        }
+        // status bar: mode name, then recording time, quiet icon, battery
+        let icon = |i| ICON_FILL.ink(i).map_or(0, |(l, r, ..)| r - l) + STATUS_GAP;
+        let right = STATUS_MARGIN + 34 + STATUS_GAP + icon(IC_NOTIFICATIONS_OFF) + SMALL.width("99:59:59") + 16;
+        for m in MODES {
+            for en in [false, true] {
+                let end = STATUS_MARGIN + BODY.width(m.name(en));
+                assert!(end + 4 <= W - right, "{}: ends at {end}, the recording mark starts at {}", m.name(en), W - right);
+            }
+        }
+    }
+
+    #[test]
     fn reset_needs_confirmation() {
         let mut a = App::new(Settings { brightness: 1, ..Settings::default() });
         a.key(Key::Back); // menu
-        for _ in 0..11 {
+        for _ in 0..12 {
             a.key(Key::Down); // "Сброс настроек"
         }
         a.key(Key::Ok);
@@ -1347,7 +1640,7 @@ mod tests {
     fn games_flow() {
         let mut a = App::new(Settings::default());
         a.key(Key::Back); // menu
-        for _ in 0..12 {
+        for _ in 0..13 {
             a.key(Key::Down); // "Игры", the second to last row
         }
         a.key(Key::Ok);
@@ -1433,8 +1726,9 @@ mod tests {
 
     #[test]
     fn settings_roundtrip() {
-        let s = Settings { brightness: 2, auto_off: 3, english: true, volume: 1, fahrenheit: true, mode: 5, own_ncv: true, range_bar: false, ..Settings::default() };
+        let s = Settings { brightness: 2, auto_off: 3, english: true, volume: 1, fahrenheit: true, mode: 5, own_ncv: true, range_bar: false, log_step: 2, ..Settings::default() };
         assert_eq!(Settings::from_bytes(&s.to_bytes()), Some(s));
+        assert_eq!(Settings::from_bytes(&[3, 4, 2, 3, 0, 0, 9, 0]), None); // no such interval
         assert_eq!(Settings::from_bytes(&[0xFF; 8]), None); // erased flash
         assert_eq!(Settings::from_bytes(&[4, 2, 1, 1, 3, 0, 0, 1]), None); // v0.3 layout: reset to defaults
         // settings saved by v1.2.0 (bit 7 unused) keep the range bar on

@@ -1,9 +1,10 @@
-//! Platform-independent UI: drawing into horizontal bands of an RGB565 screen, and the app itself.
+//! Platform-independent UI: drawing into vertical strips of an RGB565 screen, and the app itself.
 //! Shared by the device firmware and the PC simulator.
 #![cfg_attr(not(test), no_std)]
 
 pub mod app;
 pub mod games;
+pub mod log;
 pub mod meter;
 pub mod font;
 pub mod font_data;

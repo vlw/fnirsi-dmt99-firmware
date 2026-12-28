@@ -3,15 +3,15 @@
 #![allow(dead_code)]
 
 #[inline(always)]
-fn rd(a: u32) -> u32 {
+pub fn rd(a: u32) -> u32 {
     unsafe { (a as *const u32).read_volatile() }
 }
 #[inline(always)]
-fn wr(a: u32, v: u32) {
+pub fn wr(a: u32, v: u32) {
     unsafe { (a as *mut u32).write_volatile(v) }
 }
 #[inline(always)]
-fn modify(a: u32, clear: u32, set: u32) {
+pub fn modify(a: u32, clear: u32, set: u32) {
     wr(a, (rd(a) & !clear) | set)
 }
 
@@ -43,12 +43,14 @@ const IN_PULL: u32 = 0x8;
 const IN_FLOAT: u32 = 0x4;
 const ANALOG: u32 = 0x0;
 
+#[link_section = ".text.early.code"]
 fn pin_mode(port: u32, pin: u32, mode: u32) {
     let reg = port + if pin < 8 { 0 } else { 4 };
     let sh = (pin % 8) * 4;
     modify(reg, 0xF << sh, mode << sh);
 }
 
+#[link_section = ".text.early.code"]
 /// Busy-wait in milliseconds, the same SysTick sequence as the stock firmware (HCLK/8 = 18 MHz).
 pub fn delay_ms(ms: u32) {
     if ms == 0 {
@@ -67,6 +69,7 @@ pub mod clock {
     use super::*;
 
     /// 8 MHz HSE x18 = 144 MHz, APB1 72 MHz; register for register as stock SystemInit.
+    #[link_section = ".text.early.code"]
     pub fn init() {
         modify(RCC_CTLR, 0, 1);
         wr(RCC_CFGR0, rd(RCC_CFGR0) & 0xF0FF_0000);
@@ -97,6 +100,7 @@ pub mod clock {
     }
 
     /// Restart through the bootloader (PFIC system reset).
+    #[link_section = ".text.early.code"]
     pub fn reset() -> ! {
         wr(PFIC_CFGR, 0xBEEF_0000 | 1 << 7);
         loop {}
@@ -107,11 +111,13 @@ pub mod power {
     use super::*;
 
     /// PC1 high holds the power supply on.
+    #[link_section = ".text.early.code"]
     pub fn hold() {
         wr(GPIOC + BSHR, 1 << 1); // set the level before switching to output: no glitch low
         pin_mode(GPIOC, 1, OUT_PP);
     }
 
+    #[link_section = ".text.early.code"]
     pub fn off() -> ! {
         super::buzzer::off();
         super::lcd::fill(0);
@@ -129,6 +135,7 @@ pub mod backlight {
     use super::*;
 
     /// TIM8 CH1 on PC6, 300 Hz PWM2; `compare` 0 = full brightness, 100 = off (stock values).
+    #[link_section = ".text.early.code"]
     pub fn set(compare: u32) {
         pin_mode(GPIOC, 6, AF_PP);
         wr(TIM8 + 0x28, 4799); // PSC
@@ -168,6 +175,7 @@ pub mod buzzer {
         pin_mode(GPIOA, 1, AF_PP);
     }
 
+    #[link_section = ".text.early.code"]
     pub fn off() {
         wr(TIM2, 0);
         wr(GPIOA + BCR, 1 << 1);
@@ -177,6 +185,7 @@ pub mod buzzer {
     /// Hold the buzzer driver permanently on: the measurement chip, which shares the buzzer,
     /// then cannot make it oscillate, so its mode-change beep is silenced. Keep it short
     /// (the coil draws DC while held) and end it with `off()`.
+    #[link_section = ".text.early.code"]
     pub fn hold() {
         modify(RCC_APB2PCENR, 0, 1 << 2); // may run before clock::init
         wr(TIM2, 0);
@@ -262,11 +271,18 @@ pub mod keys {
         unsafe { *core::ptr::addr_of_mut!(INSTANT) = on };
     }
 
+    #[link_section = ".text.early.code"]
     pub fn init() {
         for pin in [2, 8, 9, 10, 11, 12] {
             wr(GPIOC + BSHR, 1 << pin); // pull-up
             pin_mode(GPIOC, pin, IN_PULL);
         }
+    }
+
+    /// The power key alone, for the screens shown when nothing else can run.
+    #[link_section = ".text.early.code"]
+    pub fn power_down() -> bool {
+        rd(GPIOC + INDR) & (1 << POWER_PIN) == 0
     }
 
     /// Call every 10 ms. Arrows auto-repeat; OK is a short press, holding OK is Back.
@@ -406,6 +422,105 @@ pub mod meter_uart {
     }
 }
 
+pub mod flash {
+    //! Internal flash, written with the same sequence as the stock firmware.
+    use super::*;
+
+    const FLASH: u32 = 0x4002_2000;
+    const KEYR: u32 = FLASH + 0x04;
+    const STATR: u32 = FLASH + 0x0C;
+    const CTLR: u32 = FLASH + 0x10;
+    const ADDR: u32 = FLASH + 0x14;
+    const MODEKEYR: u32 = FLASH + 0x24;
+
+    fn wait() {
+        while rd(STATR) & 1 != 0 {}
+    }
+
+    /// Run `f` with the flash writable. The bus clock is halved meanwhile, so a byte arriving from
+    /// the measurement chip at that moment is garbled.
+    pub fn unlocked(f: impl FnOnce()) {
+        let cfgr = rd(RCC_CFGR0);
+        modify(RCC_CFGR0, 0, 0x80); // HCLK = SYSCLK/2: required for flash writes above 120 MHz
+        wr(KEYR, 0x4567_0123);
+        wr(KEYR, 0xCDEF_89AB);
+        wr(STATR, 0x31);
+        f();
+        modify(CTLR, 0, 0x80); // lock
+        wr(RCC_CFGR0, (rd(RCC_CFGR0) & !0xF0) | (cfgr & 0xF0));
+    }
+
+    /// Erase 256 bytes (fast erase); only as the first operation inside `unlocked`.
+    pub fn erase_page(a: u32) {
+        wr(MODEKEYR, 0x4567_0123);
+        wr(MODEKEYR, 0xCDEF_89AB);
+        modify(CTLR, 0, 1 << 17);
+        wr(ADDR, a);
+        modify(CTLR, 0, 0x40);
+        wait();
+        modify(CTLR, 1 << 17, 0);
+        modify(CTLR, 0, 1 << 15); // fast lock
+    }
+
+    /// Erase 4 KB (standard erase).
+    pub fn erase_sector(a: u32) {
+        wait();
+        modify(CTLR, 0, 2);
+        wr(ADDR, a);
+        modify(CTLR, 0, 0x40);
+        wait();
+        modify(CTLR, 2, 0);
+    }
+
+    pub fn program(a: u32, v: u16) {
+        wait();
+        modify(CTLR, 0, 1); // PG
+        unsafe { (a as *mut u16).write_volatile(v) };
+        wait();
+        modify(CTLR, 1, 0);
+    }
+}
+
+pub mod log_flash {
+    //! Recordings: 220 KB of internal flash the stock firmware leaves erased, after its settings page.
+    use super::*;
+
+    pub const START: u32 = 0x0804_1000;
+    pub const END: u32 = 0x0807_8000;
+    const SECTOR: u32 = 0x1000;
+
+    pub struct Log;
+
+    impl ui::log::Store for Log {
+        fn len(&self) -> usize {
+            ((END - START) / 4) as usize
+        }
+        fn read(&self, i: usize) -> u32 {
+            rd(START + 4 * i as u32)
+        }
+        fn write(&mut self, i: usize, w: u32) -> bool {
+            let a = START + 4 * i as u32;
+            assert!((START..END).contains(&a));
+            // high half last: it carries the bits that mark a record as written
+            flash::unlocked(|| {
+                flash::program(a, w as u16);
+                flash::program(a + 2, (w >> 16) as u16);
+            });
+            rd(a) == w
+        }
+    }
+
+    /// Erase everything, last sector first: if the power goes, what is left still starts at START.
+    pub fn erase() {
+        for a in (START..END).step_by(SECTOR as usize).rev() {
+            if (a..a + SECTOR).step_by(4).any(|w| rd(w) != 0xE339_E339) {
+                flash::unlocked(|| flash::erase_sector(a));
+            }
+            timer::now(); // keeps counting through a long erase
+        }
+    }
+}
+
 pub mod settings_flash {
     //! Settings live in the stock settings page at 0x08040000 (256 bytes, fast erase), written
     //! with the same sequence as the stock firmware. Halfword 0 is kept non-zero so the stock
@@ -413,12 +528,6 @@ pub mod settings_flash {
     use super::*;
 
     const PAGE: u32 = 0x0804_0000;
-    const FLASH: u32 = 0x4002_2000;
-    const KEYR: u32 = FLASH + 0x04;
-    const STATR: u32 = FLASH + 0x0C;
-    const CTLR: u32 = FLASH + 0x10;
-    const ADDR: u32 = FLASH + 0x14;
-    const MODEKEYR: u32 = FLASH + 0x24;
     const MAGIC: u16 = 0xD99C;
 
     fn hw(i: u32) -> u16 {
@@ -445,38 +554,18 @@ pub mod settings_flash {
         (0..7).all(|i| hw(i as u32) == want[i]).then_some(d)
     }
 
-    fn wait() {
-        while rd(STATR) & 1 != 0 {}
-    }
-
     pub fn save(data: &[u8; 8]) {
         let img = image(data);
         if (0..7).all(|i| hw(i as u32) == img[i]) {
             return; // unchanged: spare the flash
         }
-        let cfgr = rd(RCC_CFGR0);
-        modify(RCC_CFGR0, 0, 0x80); // HCLK = SYSCLK/2: required for flash writes above 120 MHz
-        wr(KEYR, 0x4567_0123);
-        wr(KEYR, 0xCDEF_89AB);
-        wr(STATR, 0x31);
-        wr(MODEKEYR, 0x4567_0123);
-        wr(MODEKEYR, 0xCDEF_89AB);
-        modify(CTLR, 0, 1 << 17); // fast page erase (256 B)
-        wr(ADDR, PAGE);
-        modify(CTLR, 0, 0x40);
-        wait();
-        modify(CTLR, 1 << 17, 0);
-        modify(CTLR, 0, 1 << 15); // fast lock
-        for i in 0..128u32 {
-            let v = if (i as usize) < img.len() { img[i as usize] } else { 0 };
-            wait();
-            modify(CTLR, 0, 1); // PG
-            unsafe { ((PAGE + 2 * i) as *mut u16).write_volatile(v) };
-            wait();
-            modify(CTLR, 1, 0);
-        }
-        modify(CTLR, 0, 0x80); // lock
-        wr(RCC_CFGR0, (rd(RCC_CFGR0) & !0xF0) | (cfgr & 0xF0));
+        flash::unlocked(|| {
+            flash::erase_page(PAGE);
+            for i in 0..128u32 {
+                let v = if (i as usize) < img.len() { img[i as usize] } else { 0 };
+                flash::program(PAGE + 2 * i, v);
+            }
+        });
     }
 }
 
@@ -491,7 +580,8 @@ pub mod lcd {
     const WR_: u32 = 1 << 13;
 
     // cmd, n, data... (stock V2.4 init table)
-    const INIT: &[u8] = &[
+    #[link_section = ".text.early.data"]
+    static INIT: [u8; 70] = [
         0x36, 1, 0x00, 0x3A, 1, 0x05, 0xB2, 5, 0x0C, 0x0C, 0x00, 0x33, 0x33, 0xB7, 1, 0x35, 0xBB, 1, 0x28,
         0xC0, 1, 0x2C, 0xC2, 1, 0x01, 0xC3, 1, 0x0B, 0xC4, 1, 0x20, 0xC6, 1, 0x0F, 0xD0, 2, 0xA4, 0xA1,
         0xE0, 14, 0xD0, 0x01, 0x08, 0x0F, 0x11, 0x2A, 0x36, 0x55, 0x44, 0x3A, 0x0B, 0x06, 0x11, 0x20,
@@ -506,6 +596,7 @@ pub mod lcd {
         unsafe { core::arch::asm!("nop", "nop") };
     }
 
+    #[link_section = ".text.early.code"]
     fn word(v: u16, data: bool) {
         wr(GPIOC + if data { BSHR } else { BCR }, DC);
         wr(GPIOC + BCR, CS);
@@ -514,6 +605,7 @@ pub mod lcd {
         wr(GPIOC + BSHR, CS);
     }
 
+    #[link_section = ".text.early.code"]
     fn cmd(c: u8, data: &[u8]) {
         word(c as u16, false);
         for &d in data {
@@ -521,12 +613,14 @@ pub mod lcd {
         }
     }
 
+    #[link_section = ".text.early.code"]
     fn window(x0: u16, y0: u16, x1: u16, y1: u16) {
         cmd(0x2A, &[(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8]);
         cmd(0x2B, &[(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8]);
         word(0x2C, false);
     }
 
+    #[link_section = ".text.early.code"]
     fn stream(px: impl Iterator<Item = u16>) {
         wr(GPIOC + BSHR, DC);
         wr(GPIOC + BCR, CS);
@@ -537,6 +631,7 @@ pub mod lcd {
         wr(GPIOC + BSHR, CS);
     }
 
+    #[link_section = ".text.early.code"]
     pub fn init() {
         wr(GPIOC + BSHR, RST | CS | DC | RD | WR_);
         for pin in [3, 4, 5, 7, 13] {
@@ -552,20 +647,36 @@ pub mod lcd {
         delay_ms(20);
         cmd(0x11, &[]); // sleep out
         delay_ms(120);
-        let mut i = 0;
-        while i < INIT.len() {
-            let n = INIT[i + 1] as usize;
-            cmd(INIT[i], &INIT[i + 2..i + 2 + n]);
-            i += 2 + n;
+        // SAFETY: stays inside INIT; no slice indexing, whose panic path lies outside the early block.
+        unsafe {
+            let (mut p, end) = (INIT.as_ptr(), INIT.as_ptr().add(INIT.len()));
+            while p < end {
+                let n = p.add(1).read_volatile() as usize;
+                word(p.read_volatile() as u16, false);
+                for i in 0..n {
+                    word(p.add(2 + i).read_volatile() as u16, true);
+                }
+                p = p.add(2 + n);
+            }
         }
         cmd(0x29, &[]); // display on
-        cmd(0x36, &[0x60]); // landscape 320x240, as stock
+        word(0x36, false); // landscape 320x240, as stock
+        word(0x60, true);
         fill(0);
     }
 
+    #[link_section = ".text.early.code"]
     pub fn fill(color: u16) {
         window(0, 0, 319, 239);
         stream(core::iter::repeat(color).take(320 * 240));
+    }
+
+    /// One character 8 pixels wide, white on black; `bits` points at its rows.
+    #[link_section = ".text.early.code"]
+    pub fn glyph(x: u16, y: u16, bits: *const u8, rows: u32) {
+        window(x, y, x + 7, y + rows as u16 - 1);
+        // SAFETY: the caller passes a whole glyph.
+        stream((0..rows * 8).map(|i| if unsafe { bits.add(i as usize / 8).read_volatile() } & 0x80 >> (i % 8) != 0 { 0xFFFF } else { 0 }));
     }
 
     /// Send a `w` x `h` rectangle with its top left corner at `x`, `y`.

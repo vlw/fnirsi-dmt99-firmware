@@ -3,12 +3,18 @@
 #![no_std]
 #![no_main]
 
+mod early;
+mod early_font;
 mod hw;
+mod link;
 mod timing;
+mod usb;
 
+use core::fmt::Write;
 use hw::*;
+use link::Link;
 use ui::app::{App, Inputs, Settings, Sound};
-use ui::meter::Stream;
+use ui::meter::{Frame, Stream};
 use ui::app::{battery_percent, CAROUSEL_ROWS, READING_ROWS, STATUS_ROWS};
 
 core::arch::global_asm!(
@@ -62,18 +68,25 @@ reset:
     sw zero, 0(a0)
     addi a0, a0, 4
     j 3b
-4:  call main
-    j power_off_and_halt
+4:  call boot_check
+    call main
     .balign 4
 trap:
-    j power_off_and_halt
+    csrr a0, mcause
+    csrr a1, mepc
+    la sp, _stack_top
+    j trapped
     .option pop
 "#
 );
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    power_off_and_halt()
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    let mut t = ui::Txt::<120>::new();
+    if let Some(l) = info.location() {
+        let _ = write!(t, "{}:{}", l.file(), l.line());
+    }
+    early::screen(&early::FAULT, t.as_str().as_bytes())
 }
 
 static mut STRIP: [u16; ui::STRIP_PIXELS] = [0; ui::STRIP_PIXELS];
@@ -115,8 +128,10 @@ fn apply_backlight(s: &Settings) {
     backlight::set(BACKLIGHT[s.brightness as usize - 1]);
 }
 
-/// Save settings, play the power-off beep if enabled, cut power.
-fn shutdown(app: &App) -> ! {
+/// Finish the recording, save settings, play the power-off beep if enabled, cut power.
+fn shutdown(app: &mut App) -> ! {
+    app.log.stop();
+    app.log.flush(&mut log_flash::Log);
     settings_flash::save(&app.s.to_bytes());
     if app.s.off_beep {
         buzzer::on(app.s.beep_duty());
@@ -129,30 +144,32 @@ fn shutdown(app: &App) -> ! {
 #[no_mangle]
 extern "C" fn main() -> ! {
     let settings = settings_flash::load().and_then(|b| Settings::from_bytes(&b)).unwrap_or_default();
-    if settings.quiet_switch {
-        buzzer::hold(); // the measurement chip beeps as it powers up: mask it before anything else
-    }
-    clock::init();
-    power::hold(); // keep the power latch on before anything slow
+    // clocks, power latch and buzzer mask are already set up by early::boot_check
     keys::init();
     lcd::init();
     battery::init();
     meter_uart::init();
     timer::init();
     if !settings.quiet_switch {
-        buzzer::off(); // PA1 floats after reset: hold the buzzer driver low
+        buzzer::off();
     }
 
     let mut app = App::new(settings);
     let mut inp = read_inputs();
+    app.log.attach(&log_flash::Log);
+    app.set_cable(inp.charging);
+    let mut link = Link::new();
     redraw_rows(&app, &inp, (0, ui::H));
     apply_backlight(&app.s);
 
     let mut stream = Stream::default();
     let mut last = timer::now();
     let mut battery_at = last;
+    let mut frame_at = last; // the measurement chip's last display frame
+    let mut unplugged: u32 = 0;
     let mut idle: u32 = 0;
     let mut was_menu = false;
+    let mut save = false;
     // chip-beep masking: runs from power-on until the first mode is confirmed, then after each command
     let mut sound = if settings.quiet_switch { Sound::Mask } else { Sound::Free };
     let mut tail: u32 = if settings.quiet_switch { MASK_TAIL_TICKS } else { 0 };
@@ -161,6 +178,7 @@ extern "C" fn main() -> ! {
         // Drawing and UART transmission count towards the 10 ms polling interval.
         let mut now = timer::now();
         while now == last {
+            link.poll(app.log.used() as u32 * ui::log::PAGE as u32 * 4);
             now = timer::now();
         }
         let elapsed = now.wrapping_sub(last);
@@ -169,9 +187,26 @@ extern "C" fn main() -> ! {
         let mut reading = false;
         let mut status = false;
         let mut dirty = app.tick(now);
+        if app.take_wipe() {
+            log_flash::erase();
+            app.log.attach(&log_flash::Log);
+            meter_uart::drain(|_| {}); // garbled by the slower bus clock
+            stream = Stream::default();
+            dirty = true;
+        }
+        // the cable: stop measuring at once, start again when it has been out for 0.3 s
+        let plugged = battery::charging();
+        unplugged = if plugged { 0 } else { unplugged.saturating_add(elapsed) };
+        if (plugged || unplugged >= 30) && app.set_cable(plugged) {
+            inp = read_inputs();
+            dirty = true;
+        }
+        if plugged || app.log.recording() {
+            idle = 0;
+        }
         keys::set_instant(app.in_game());
         match keys::poll(elapsed.min(u16::MAX as u32) as u16) {
-            Some(keys::Event::Power) => shutdown(&app),
+            Some(keys::Event::Power) => shutdown(&mut app),
             Some(keys::Event::Key(k)) => {
                 idle = 0;
                 let before = app.s.brightness;
@@ -183,7 +218,7 @@ extern "C" fn main() -> ! {
             None => {}
         }
         if was_menu && !app.in_menu() {
-            settings_flash::save(&app.s.to_bytes()); // leaving the menu commits the settings
+            save = true; // leaving the menu commits the settings
         }
         was_menu = app.in_menu();
         let mut mask_elapsed = elapsed;
@@ -196,8 +231,13 @@ extern "C" fn main() -> ! {
             }
             meter_uart::send(&cmd);
         }
+        let mut quiet = now.wrapping_sub(frame_at) >= 100;
         meter_uart::drain(|b| {
             if let Some(f) = stream.feed(b) {
+                if matches!(f, Frame::Display(_)) {
+                    frame_at = now;
+                    quiet = !app.awaiting_ack();
+                }
                 let mode = app.mode();
                 if app.on_frame(f) {
                     dirty |= mode != app.mode();
@@ -205,6 +245,13 @@ extern "C" fn main() -> ! {
                 }
             }
         });
+        if quiet {
+            // the next frame is more than 0.1 s away: time to write flash
+            app.log.flush(&mut log_flash::Log);
+            if core::mem::take(&mut save) {
+                settings_flash::save(&app.s.to_bytes());
+            }
+        }
         // keep masking while the chip has not confirmed the mode, then for the tail
         if tail > 0 {
             masked_for += mask_elapsed;
@@ -218,14 +265,17 @@ extern "C" fn main() -> ! {
         if now.wrapping_sub(battery_at) >= 200 {
             battery_at = now;
             let next = read_inputs();
-            status = !app.in_game() && (next.charging != inp.charging
+            status |= !app.in_game() && (next.charging != inp.charging
                 || battery_percent(next.battery_mv) != battery_percent(inp.battery_mv));
             inp = next;
         }
         let off_min = app.s.auto_off_minutes();
         if off_min != 0 && idle >= off_min * 60 * 100 {
-            shutdown(&app);
+            shutdown(&mut app);
         }
+        let (all, bar) = app.log_changed();
+        dirty |= all;
+        status |= bar;
         if dirty {
             redraw_rows(&app, &inp, (0, ui::H));
         } else {
@@ -240,10 +290,6 @@ extern "C" fn main() -> ! {
                 redraw_rows(&app, &inp, CAROUSEL_ROWS);
             }
         }
+        link.set(app.cable()); // after drawing: it takes a moment
     }
-}
-
-#[no_mangle]
-extern "C" fn power_off_and_halt() -> ! {
-    power::off()
 }

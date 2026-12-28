@@ -29,17 +29,12 @@ echo "[1/3] Compiling (cargo build --release --target $TARGET)"
 (cd device && cargo build --release)
 
 echo "[2/3] Converting ELF to $OUT ($OBJCOPY)"
-"$OBJCOPY" -O binary "device/target/$TARGET/release/device" "$OUT"
+"$OBJCOPY" -O binary "device/target/$TARGET/release/device" device/target/raw.bin
 
-echo "[3/3] Checking the image"
+echo "[3/3] Checking the image and adding its checksum"
 # The stock bootloader installs the image at 0x6400 and jumps there: the image must start with a
 # jump, keep vector slot 0 at offset 0x38, and end before the settings page.
-python3 -I - "$OUT" <<'EOF'
-import struct, sys
-b = open(sys.argv[1], "rb").read()
-assert b[:2] == b"\x6f\x00" and struct.unpack_from("<I", b, 0x38)[0] == 0x6400, "bad image header"
-assert len(b) <= 0x30000 - 0x6400, f"image too large: {len(b)} bytes"
-EOF
+python3 tools/seal.py device/target/raw.bin "$OUT"
 
 echo
 echo "Done: $OUT ($(stat -c %s "$OUT") bytes)"
