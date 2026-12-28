@@ -75,7 +75,7 @@ extern "C" fn boot_check() {
     power::hold();
     // firmware before 1.3.1-r6 kept recordings here too: only the mark itself means an update
     if rd(STAGE_STATE) == BEGUN {
-        finish_update(); // the power went while an update was being received or installed
+        finish_update(false); // the power went while an update was being received or installed
     }
     if !image_ok() {
         screen(&DAMAGED, &[]);
@@ -116,11 +116,12 @@ pub fn staged() -> u32 {
 }
 
 /// Install the image that waits, if it is whole, clean its place and start the firmware afresh. No reset in between: on
-/// the battery the meter would switch off, as nothing would hold PC1.
+/// the battery the meter would switch off, as nothing would hold PC1. At power-on (`fresh` false) a whole firmware stays:
+/// either it is the new one already or it came through BOOT; a torn one is finished the slow way, sure to work.
 #[inline(never)]
 #[link_section = ".text.update"]
-pub fn finish_update() -> ! {
-    let size = if rd(STAGE_STATE + 8) == READY { staged() } else { 0 };
+pub fn finish_update(fresh: bool) -> ! {
+    let size = if rd(STAGE_STATE + 8) == READY && (fresh || !image_ok()) { staged() } else { 0 };
     let (mut from, end, mut to) = (addr_of!(_install) as u32, addr_of!(_install_end) as u32, RAM_CODE);
     // SAFETY: copies a position-independent function into unused RAM and calls it there.
     unsafe {
@@ -129,7 +130,7 @@ pub fn finish_update() -> ! {
             (from, to) = (from + 4, to + 4);
         }
         core::arch::asm!("fence.i");
-        core::mem::transmute::<usize, extern "C" fn(u32) -> !>(RAM_CODE as usize)(size)
+        core::mem::transmute::<usize, extern "C" fn(u32, bool) -> !>(RAM_CODE as usize)(size, fresh)
     }
 }
 
@@ -137,23 +138,29 @@ pub fn finish_update() -> ! {
 /// did not change). If the power goes, the next start carries on; if it goes in those last pages, only BOOT helps.
 #[no_mangle]
 #[link_section = ".text.update_ram"]
-extern "C" fn install(size: u32) -> ! {
+extern "C" fn install(size: u32, fast: bool) -> ! {
     use flash::PAGE;
+    // A page goes through RAM: reading the upper flash while a page is being loaded hangs the chip (r6 and r7 did).
+    let mut page = core::mem::MaybeUninit::<[u32; (PAGE / 4) as usize]>::uninit();
+    let page = page.as_mut_ptr() as *mut u32;
     let mut at = (size + PAGE - 1) & !(PAGE - 1);
     while at != 0 {
         at -= PAGE;
-        let (from, to) = (STAGE + at, 0x0800_0000 + IMAGE + at);
+        let to = 0x0800_0000 + IMAGE + at;
         let mut tries = 3;
-        let word = |i| if at + i < size { rd(from + i) } else { flash::BLANK };
         let mut same = true;
         let mut i = 0;
         while i < PAGE {
-            same &= rd(to + i) == word(i);
+            let w = if at + i < size { rd(STAGE + at + i) } else { flash::BLANK };
+            // SAFETY: `i` stays below PAGE, here and in `word`, which is used after the whole page is filled.
+            unsafe { page.byte_add(i as usize).write_volatile(w) };
+            same &= rd(to + i) == w;
             i += 4;
         }
+        let word = |i: u32| unsafe { page.byte_add(i as usize).read_volatile() };
         while !same && tries != 0 {
             watchdog::feed();
-            same = flash::write_page(to, word, tries == 3);
+            same = flash::write_page(to, word, fast && tries == 3);
             tries -= 1;
         }
     }

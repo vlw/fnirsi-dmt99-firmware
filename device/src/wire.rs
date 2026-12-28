@@ -241,7 +241,7 @@ impl Wire {
             note(2, READY);
         }
         module_uart::stop();
-        early::finish_update()
+        early::finish_update(true)
     }
 }
 
