@@ -1,7 +1,11 @@
-//! Read-out over the cable: a USB serial port with two commands, both read-only.
-//!   I            -> "DMT99 <version> LOG <address> <bytes used>"
+//! Read-out over the cable: a USB serial port. No command changes anything in the meter.
+//!   I            -> "DMT99 <version> LOG <address> <bytes used>"; ends the live transfer
 //!   R addr len   -> "DATA addr len\n", the bytes, "\r\nCRC <crc32>\r\n"      (hex, internal flash only)
+//!   S            -> "LIVE", then "L <time> <mode> <record>" for every reading of the chip: time in 10 ms
+//!                   ticks since power-on, the record as in ui::log. Once a second "no reading" if there is none
+//!   T            -> the first events after power-on, see trace.rs
 use crate::hw::log_flash;
+use crate::trace;
 use crate::usb::Usb;
 use core::fmt::Write;
 
@@ -13,6 +17,12 @@ pub struct Link {
     ready: bool,
     /// address, bytes left, CRC so far
     dump: Option<(u32, u32, u32)>,
+    /// next start-up event to send
+    trace: Option<usize>,
+    live: bool,
+    /// the newest reading not sent yet: time, mode, record
+    reading: Option<(u32, u8, u32)>,
+    reading_at: u32,
 }
 
 fn crc_step(mut c: u32, b: u8) -> u32 {
@@ -32,7 +42,7 @@ fn hex(s: &[u8]) -> Option<u32> {
 
 impl Link {
     pub const fn new() -> Self {
-        Link { usb: Usb::new(), on: false, cmd: [0; 32], n: 0, ready: false, dump: None }
+        Link { usb: Usb::new(), on: false, cmd: [0; 32], n: 0, ready: false, dump: None, trace: None, live: false, reading: None, reading_at: 0 }
     }
 
     /// Bring the port up or take it down; takes about 0.2 s, so only call it with a finished screen.
@@ -46,6 +56,19 @@ impl Link {
             self.usb.init();
         } else {
             self.usb.off();
+        }
+    }
+
+    /// A reading for the live transfer; replaces one the PC has not fetched yet.
+    pub fn reading(&mut self, now: u32, mode: u8, record: u32) {
+        self.reading = Some((now, mode, record));
+        self.reading_at = now;
+    }
+
+    /// Nothing to show for a second: say so, the PC then knows that the meter is still there.
+    pub fn no_reading(&mut self, now: u32, mode: u8) {
+        if now.wrapping_sub(self.reading_at) >= 100 {
+            self.reading(now, mode, ui::log::NONE);
         }
     }
 
@@ -65,7 +88,7 @@ impl Link {
             }
         });
         if !self.usb.configured() {
-            (self.n, self.ready, self.dump) = (0, false, None);
+            (self.n, self.ready, self.dump, self.trace, self.live) = (0, false, None, None, false);
         } else if self.usb.can_send() {
             let mut out = [0u8; 64];
             let n = self.next(used_bytes, &mut out);
@@ -92,19 +115,41 @@ impl Link {
             *left -= n;
             return n as usize;
         }
+        if let Some(i) = self.trace {
+            let e = trace::get(i);
+            self.trace = e.map(|_| i + 1);
+            return match e {
+                Some((t, kind, val)) => text(out, format_args!("T {t} {} {val:02X}\r\n", kind as char)),
+                None => text(out, format_args!("T END\r\n")),
+            };
+        }
         if !self.ready {
-            return 0;
+            return match self.reading.take() {
+                Some((t, mode, record)) if self.live => text(out, format_args!("L {t:X} {mode:02X} {record:08X}\r\n")),
+                _ => 0,
+            };
         }
         let (cmd, n) = (self.cmd, self.n);
         (self.ready, self.n) = (false, 0);
         let mut w = cmd[..n].split(|&c| c == b' ').filter(|p| !p.is_empty());
         match (w.next(), w.next().and_then(hex), w.next().and_then(hex)) {
-            (Some(b"I"), ..) => text(out, format_args!("DMT99 {} LOG {:08X} {used_bytes:X}\r\n", ui::app::VERSION, log_flash::START)),
+            (Some(b"S"), ..) => {
+                self.live = true;
+                text(out, format_args!("LIVE\r\n"))
+            }
+            (Some(b"T"), ..) => {
+                self.trace = Some(0);
+                0
+            }
+            (Some(b"I"), ..) => {
+                self.live = false;
+                text(out, format_args!("DMT99 {} LOG {:08X} {used_bytes:X}\r\n", ui::app::VERSION, log_flash::START))
+            }
             (Some(b"R"), Some(at), Some(len)) if at >= 0x0800_0000 && at.checked_add(len).is_some_and(|e| e <= log_flash::END) => {
                 self.dump = Some((at, len, !0));
                 text(out, format_args!("DATA {at:08X} {len:X}\n"))
             }
-            _ => text(out, format_args!("ERR use I or R addr len (hex)\r\n")),
+            _ => text(out, format_args!("ERR use I, S, T or R addr len (hex)\r\n")),
         }
     }
 }

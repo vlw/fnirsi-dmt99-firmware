@@ -15,7 +15,7 @@ pub const PAGE: usize = 64;
 const HEADER: usize = 4;
 const MAGIC: u32 = 0xD991 | 1 << 16;
 /// A record without a reading: the chip was changing range or mode, or was silent.
-const NONE: u32 = 1 << 30;
+pub const NONE: u32 = 1 << 30;
 
 /// Recording intervals to choose from, in 10 ms ticks. The first is the default.
 pub const STEPS: [u16; 4] = [100, 1000, 6000, 20];

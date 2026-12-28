@@ -8,6 +8,7 @@ mod early_font;
 mod hw;
 mod link;
 mod timing;
+mod trace;
 mod usb;
 
 use core::fmt::Write;
@@ -106,6 +107,7 @@ fn apply_sound(cur: &mut Sound, want: Sound, duty: u32) {
     if *cur == want {
         return;
     }
+    trace::add(match want { Sound::Free => b'F', Sound::Mask => b'M', Sound::Tone { .. } => b'O' }, 0);
     match want {
         Sound::Free => buzzer::off(),
         Sound::Mask => buzzer::hold(),
@@ -174,6 +176,7 @@ extern "C" fn main() -> ! {
     let mut sound = if settings.quiet_switch { Sound::Mask } else { Sound::Free };
     let mut tail: u32 = if settings.quiet_switch { MASK_TAIL_TICKS } else { 0 };
     let mut masked_for: u32 = 0;
+    trace::add(if settings.quiet_switch { b'M' } else { b'F' }, inp.charging as u8);
     loop {
         // Drawing and UART transmission count towards the 10 ms polling interval.
         let mut now = timer::now();
@@ -200,6 +203,7 @@ extern "C" fn main() -> ! {
         if (plugged || unplugged >= 30) && app.set_cable(plugged) {
             inp = read_inputs();
             dirty = true;
+            trace::add(b'U', plugged as u8);
         }
         if plugged || app.log.recording() {
             idle = 0;
@@ -229,14 +233,22 @@ extern "C" fn main() -> ! {
                 masked_for = 0;
                 mask_elapsed = 0;
             }
+            trace::add(b'C', cmd[3]);
             meter_uart::send(&cmd);
         }
         let mut quiet = now.wrapping_sub(frame_at) >= 100;
         meter_uart::drain(|b| {
             if let Some(f) = stream.feed(b) {
-                if matches!(f, Frame::Display(_)) {
-                    frame_at = now;
-                    quiet = !app.awaiting_ack();
+                match f {
+                    Frame::Display(r) => {
+                        frame_at = now;
+                        quiet = !app.awaiting_ack();
+                        trace::add(b'D', !quiet as u8);
+                        if quiet && !app.paused() {
+                            link.reading(now, app.mode() as u8, ui::log::pack(&r));
+                        }
+                    }
+                    Frame::Event(id) => trace::add(b'E', id),
                 }
                 let mode = app.mode();
                 if app.on_frame(f) {
@@ -245,6 +257,7 @@ extern "C" fn main() -> ! {
                 }
             }
         });
+        link.no_reading(now, app.mode() as u8);
         if quiet {
             // the next frame is more than 0.1 s away: time to write flash
             app.log.flush(&mut log_flash::Log);

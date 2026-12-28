@@ -281,7 +281,7 @@ pub struct App {
     shown_second: Option<u32>,
     /// erasing the recordings was confirmed: the device does it after the next redraw
     wipe: bool,
-    /// the cable is in: no measuring, as on the stock firmware
+    /// the cable is in: only modes for parts without power measure
     cable: bool,
 }
 
@@ -293,6 +293,11 @@ const ACK_FRAMES: u8 = 3;
 const MAX_RETRIES: u8 = 3;
 
 const ANIM_STEPS: u8 = 6;
+/// What still works with the cable in, under the notice of a paused mode.
+const CABLE_HINT: [(&str, &str); 2] = [
+    ("Вниз: температура, NCV", "Down: temperature, NCV"),
+    ("Вправо: сопротивление, ёмкость", "Right: resistance, capacitance"),
+];
 /// Screen rows the mode strip occupies (redrawn alone while it animates).
 pub const CAROUSEL_ROWS: (i32, i32) = (188, 240);
 
@@ -368,11 +373,12 @@ impl App {
     }
 
     /// The cable was plugged in or pulled out; returns true if the screen must be redrawn.
-    /// The probes stay connected to the measurement chip either way: this only stops their use.
+    /// The probes stay connected to the measurement chip either way: a paused mode only hides readings.
     pub fn set_cable(&mut self, on: bool) -> bool {
         if on == self.cable {
             return false;
         }
+        let was_paused = self.paused();
         self.cable = on;
         self.screen = Screen::Measure;
         self.game = None;
@@ -380,7 +386,7 @@ impl App {
         self.confirm = None;
         if on {
             self.log.stop();
-        } else {
+        } else if was_paused {
             self.set_mode(self.mode()); // start over, as the stock firmware does
         }
         true
@@ -388,6 +394,11 @@ impl App {
 
     pub fn cable(&self) -> bool {
         self.cable
+    }
+
+    /// The cable is in and the mode is one for live circuits: readings are ignored.
+    pub fn paused(&self) -> bool {
+        self.cable && !self.mode().without_power()
     }
 
     /// The recording time or state on screen is out of date: (redraw everything, redraw the status bar).
@@ -432,9 +443,6 @@ impl App {
 
     /// Buzzer state for own NCV / continuity sounds at time `t10` (10 ms ticks).
     pub fn sound(&self, t10: u32) -> Sound {
-        if self.cable {
-            return Sound::Mask;
-        }
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.sound(t10);
         }
@@ -470,7 +478,7 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.screen == Screen::Measure && self.anim > 0 && !self.cable
+        self.screen == Screen::Measure && self.anim > 0 && !self.paused()
     }
 
     /// Advance the carousel animation by one frame (call every ~20 ms while `animating`).
@@ -518,7 +526,7 @@ impl App {
                 }
                 false
             }
-            Frame::Display(_) if self.cable => false,
+            Frame::Display(_) if self.paused() => false,
             Frame::Display(r) => {
                 self.live = Some(r);
                 self.live_at = self.now;
@@ -544,7 +552,7 @@ impl App {
     /// Handle a key; returns true if the screen must be redrawn.
     pub fn key(&mut self, k: Key) -> bool {
         if self.cable {
-            return false;
+            return self.cable_key(k);
         }
         match self.screen {
             Screen::Log => self.log_key(k),
@@ -564,6 +572,21 @@ impl App {
                 dirty
             }
         }
+    }
+
+    /// With the cable in the arrows only reach the modes for parts without power.
+    fn cable_key(&mut self, k: Key) -> bool {
+        let next = match (k, self.mode()) {
+            (Key::Right, Mode::Ohm) => Mode::Cap,
+            (Key::Right, Mode::Cap) => Mode::Diode,
+            (Key::Right, _) => Mode::Ohm,
+            (Key::Down, Mode::Temp) => Mode::Ncv,
+            (Key::Down, _) => Mode::Temp,
+            (Key::Up | Key::UpLong, _) if !self.paused() => return self.measure_key(k),
+            _ => return false,
+        };
+        self.set_mode(next);
+        true
     }
 
     fn log_key(&mut self, k: Key) -> bool {
@@ -816,7 +839,7 @@ impl App {
             return g.draw(c, en, self.best[g.index()][g.level()]);
         }
         c.clear(BG);
-        if self.cable {
+        if self.paused() {
             return self.cable_screen(c, inp);
         }
         if c.y0 < STATUS_ROWS.1 {
@@ -884,16 +907,17 @@ impl App {
         }
     }
 
-    /// Shown instead of everything else while the cable is in.
+    /// Shown instead of a paused mode.
     fn cable_screen(&self, c: &mut Canvas, inp: &Inputs) {
         let en = self.s.english;
         c.text(&BODY, STATUS_MARGIN, status_baseline(), tr(en, "Кабель подключён", "Cable connected"), ON_SURFACE);
         battery_icon(c, W - STATUS_MARGIN, STATUS_CY, inp);
         c.round_rect(12, 36, W - 24, 192, 28, SURFACE);
-        c.text_mid(&TITLE, W / 2, 84, tr(en, "Измерения на паузе", "Measuring is stopped"), ON_SURFACE);
+        c.text_mid(&TITLE, W / 2, 84, tr(en, "Измерения на паузе", "Measuring is paused"), ON_SURFACE);
         c.text_mid(&BODY, W / 2, 130, tr(en, "Снимите щупы с цепи", "Keep the probes off circuits"), RED);
-        c.text_mid(&SMALL, W / 2, 176, tr(en, "Записи скачивает программа на ПК", "A PC program reads the recordings"), ON_SURFACE_VAR);
-        c.text_mid(&SMALL, W / 2, 200, tr(en, "Выньте кабель, чтобы измерять", "Unplug the cable to measure"), ON_SURFACE_VAR);
+        for (i, (ru, english)) in CABLE_HINT.iter().enumerate() {
+            c.text_mid(&SMALL, W / 2, 176 + 24 * i as i32, tr(en, ru, english), ON_SURFACE_VAR);
+        }
     }
 
     fn log_list(&self, c: &mut Canvas) {
@@ -1506,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn cable_stops_measuring() {
+    fn cable_pauses_live_circuit_modes() {
         let volt = |n| Frame::Display(Reading { symbols: [1, 2, 3, n], decimal_after: 2, unit: 6, ..Reading::default() });
         let mut a = App::new(Settings { mode: 1, own_continuity: true, ..Settings::default() });
         a.take_command();
@@ -1515,16 +1539,46 @@ mod tests {
         a.key(Key::Back); // in the menu when the cable goes in
         assert!(a.set_cable(true));
         assert!(!a.set_cable(true));
-        assert!(!a.in_menu());
-        assert_eq!((a.take_command(), a.sound(0)), (None, Sound::Mask));
+        assert!(!a.in_menu() && a.paused());
+        // the buzzer must not be held for as long as the cable is in: that keeps current in its coil
+        assert_eq!((a.take_command(), a.sound(0)), (None, Sound::Free));
         assert!(!a.on_frame(volt(2)), "readings must not be shown");
-        assert!(!a.key(Key::Right) && !a.key(Key::Back));
-        assert_eq!(a.mode(), Mode::DcV);
+        for k in [Key::Back, Key::Ok, Key::Left, Key::LeftLong, Key::RightLong, Key::Up, Key::UpLong] {
+            assert!(!a.key(k) && a.mode() == Mode::DcV, "{k:?}");
+        }
         assert!(a.set_cable(false));
         assert_eq!(a.reading, None);
         assert_eq!(a.take_command(), Some(Mode::DcV.command())); // same mode again
         a.on_frame(Frame::Event(Mode::DcV as u8));
         assert!(a.on_frame(volt(3)));
+    }
+
+    #[test]
+    fn cable_keeps_modes_for_parts_without_power() {
+        let temp = |n| Frame::Display(Reading { symbols: [0, 0, 2, n], unit: 21, ..Reading::default() });
+        let mut a = App::new(Settings { mode: 1, ..Settings::default() });
+        a.set_cable(true);
+        let mut seen = std::vec![];
+        for k in [Key::Down, Key::Down, Key::Down, Key::Right, Key::Right, Key::Right, Key::Right, Key::Down] {
+            assert!(a.key(k) && !a.paused());
+            assert_eq!(a.take_command(), Some(a.mode().command()));
+            a.on_frame(Frame::Event(a.mode() as u8));
+            seen.push(a.mode());
+        }
+        assert_eq!(seen, [Mode::Temp, Mode::Ncv, Mode::Temp, Mode::Ohm, Mode::Cap, Mode::Diode, Mode::Ohm, Mode::Temp]);
+        assert!(a.on_frame(temp(1)));
+        for k in [Key::Ok, Key::Left, Key::LeftLong, Key::RightLong, Key::Back] {
+            assert!(!a.key(k) && a.mode() == Mode::Temp, "{k:?}");
+        }
+        // pulling the cable out does not interrupt it
+        assert!(a.set_cable(false));
+        assert_eq!(a.take_command(), None);
+        assert!(a.on_frame(temp(2)));
+        assert!(a.set_cable(true) && a.on_frame(temp(3)));
+        for m in MODES {
+            let dead = matches!(m, Mode::Temp | Mode::Ncv | Mode::Ohm | Mode::Cap | Mode::Diode);
+            assert_eq!(m.without_power(), dead, "{}", m.name(true));
+        }
     }
 
     /// Erased words, enough for `pages`.
@@ -1587,8 +1641,11 @@ mod tests {
         for label in ["Начать: был сбой памяти", "Начать: память полна", "Start: memory is full"] {
             assert!(LABEL_X + BODY.width(label) <= W - 28, "{label}");
         }
-        for t in ["Измерения на паузе", "Measuring is stopped"] {
+        for t in ["Измерения на паузе", "Measuring is paused"] {
             assert!(TITLE.width(t) <= W - 48, "{t}");
+        }
+        for t in CABLE_HINT.iter().flat_map(|(ru, en)| [ru, en]) {
+            assert!(SMALL.width(t) <= W - 48, "{t}");
         }
         // status bar: mode name, then recording time, quiet icon, battery
         let icon = |i| ICON_FILL.ink(i).map_or(0, |(l, r, ..)| r - l) + STATUS_GAP;

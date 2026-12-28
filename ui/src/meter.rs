@@ -59,6 +59,10 @@ pub fn group_of(m: Mode) -> &'static [Mode] {
 }
 
 impl Mode {
+    /// Modes for parts without power: nothing live is on the probes, so they run with the cable in.
+    pub fn without_power(self) -> bool {
+        matches!(self, Mode::Temp | Mode::Ncv | Mode::Ohm | Mode::Cap | Mode::Diode)
+    }
     pub fn from_id(id: u8) -> Option<Mode> {
         MODES.iter().copied().find(|m| *m as u8 == id)
     }
