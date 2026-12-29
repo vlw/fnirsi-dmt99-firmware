@@ -822,7 +822,7 @@ impl App {
                 let raw = (m, d, r.unit);
                 let (mut m, d, u) = self.rel.map_or(raw, |base| difference(raw, base));
                 if u == 21 && self.s.fahrenheit {
-                    m = m * 9 / 5 + if self.rel.is_some() { 0 } else { 32 * d };
+                    m = (m * 9 + 2 * m.signum()) / 5 + if self.rel.is_some() { 0 } else { 32 * d };
                     unit = "°F";
                 } else if u != r.unit {
                     unit = Reading { unit: u, ..*r }.unit_str();
@@ -1261,6 +1261,20 @@ mod tests {
             assert!(!a.on_frame(Frame::Display(r)));
             assert_eq!(a.sound(0), Sound::Mask);
             assert_eq!(a.reading, Some(active));
+        }
+    }
+
+    #[test]
+    fn fahrenheit_is_rounded() {
+        let a = App::new(Settings { fahrenheit: true, ..Settings::default() });
+        for c in -40..=999i32 {
+            let n = c.unsigned_abs();
+            let digit = |k: u32| (n / k % 10) as u8;
+            let r = Reading { symbols: [17, digit(100), digit(10), digit(1)], negative: c < 0, unit: 21, ..Reading::default() };
+            let v = a.prepare_value(&r);
+            let f: i32 = v.text.as_str().parse().unwrap();
+            let f = if v.layout.unwrap().negative { -f } else { f };
+            assert!((f as f64 - (c as f64 * 1.8 + 32.0)).abs() <= 0.5, "{c} C -> {f} F");
         }
     }
 
