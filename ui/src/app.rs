@@ -267,7 +267,13 @@ pub struct App {
     /// reset confirmation dialog: Some(selected button), 0 = Отмена, 1 = Да
     confirm: Option<u8>,
     unacked_frames: u8,
+    /// when the chip last said anything, and whether the card says that it is silent
+    heard_at: u32,
+    lost: bool,
 }
+
+/// 10 ms ticks without a word from the measurement chip after which its last reading is taken off the screen.
+const LOST: u32 = 300;
 
 /// Display frames to wait for the chip's mode event before resending (it may still be booting).
 const ACK_FRAMES: u8 = 3;
@@ -317,6 +323,8 @@ impl App {
             now: 0,
             confirm: None,
             unacked_frames: 0,
+            heard_at: 0,
+            lost: false,
         }
     }
 
@@ -332,12 +340,20 @@ impl App {
     /// Advance time to `t` (10 ms ticks); returns true if the screen must be redrawn.
     pub fn tick(&mut self, t: u32) -> bool {
         self.now = t;
+        let lost = !self.lost && t.wrapping_sub(self.heard_at) >= LOST;
+        if lost {
+            self.lost = true;
+            self.live = None;
+            if !self.hold {
+                self.reading = None;
+            }
+        }
         let dirty = match (self.screen, &mut self.game) {
             (Screen::Play, Some(g)) => g.tick(t),
             _ => false,
         };
         self.collect_result();
-        dirty
+        dirty || lost && self.screen == Screen::Measure
     }
 
     /// A game is on screen: arrows should act on press, without long-press variants.
@@ -422,6 +438,8 @@ impl App {
 
     /// A frame from the measurement chip; returns true if the screen must be redrawn.
     pub fn on_frame(&mut self, f: Frame) -> bool {
+        self.heard_at = self.now;
+        self.lost = false;
         match f {
             Frame::Event(id) if self.awaiting == Some(id) => {
                 self.awaiting = None;
@@ -608,8 +626,12 @@ impl App {
             Key::Up if !self.hold && (matches!(m, Mode::Ncv | Mode::Live) || self.reading.is_none()) => return false,
             Key::Up => {
                 self.hold = !self.hold;
-                if let (false, Some(r)) = (self.hold, self.live) {
-                    self.on_frame(Frame::Display(r));
+                match self.live {
+                    _ if self.hold => {}
+                    Some(r) => {
+                        self.on_frame(Frame::Display(r));
+                    }
+                    None => self.reading = None, // the chip fell silent meanwhile
                 }
             }
             Key::UpLong => {
@@ -780,6 +802,11 @@ impl App {
             chip(c, "REL", TERTIARY_CONT, ON_TERTIARY_CONT);
         }
         match (mode, self.reading) {
+            (_, None) if self.lost => {
+                let en = self.s.english;
+                c.text_mid(&BODY, W / 2, CARD_CY - 8, tr(en, "Измеритель молчит", "No measurements"), RED);
+                c.text_mid(&SMALL, W / 2, CARD_CY + 24, tr(en, "Выключите и включите прибор", "Switch the meter off and on"), ON_SURFACE_VAR);
+            }
             (_, None) => {} // waiting for the chip to confirm the mode: the card stays empty
             (Mode::Ncv, Some(r)) => {
                 let level = r.symbols.iter().filter(|&&s| s == 16).count() as i32;
@@ -1308,6 +1335,31 @@ mod tests {
         let mains = Reading { symbols: [2, 3, 0, 0], decimal_after: 3, ac_dc: 1, ..dc };
         a.on_frame(Frame::Display(mains));
         assert_eq!((a.rel, a.prepare_value(&mains).text.as_str()), (None, "230.0"));
+    }
+
+    #[test]
+    fn silent_chip_leaves_no_old_reading() {
+        let r = Frame::Display(Reading { symbols: [0, 9, 9, 7], decimal_after: 1, unit: 6, ac_dc: 2, ..Reading::default() });
+        let mut a = App::new(Settings { mode: 1, ..Settings::default() });
+        let mut t = 0;
+        let mut wait = |a: &mut App, ticks: u32| (0..ticks).filter(|_| { t += 1; a.tick(t) }).count();
+        assert_eq!(wait(&mut a, 1000), 1); // it never answered: said once
+        assert!(a.lost);
+        a.on_frame(Frame::Event(a.mode() as u8));
+        assert!(!a.lost && a.on_frame(r));
+        assert_eq!(wait(&mut a, 299), 0);
+        assert!(a.reading.is_some());
+        assert_eq!(wait(&mut a, 1), 1);
+        assert_eq!((a.reading, a.live, a.lost), (None, None, true));
+        assert!(a.on_frame(r)); // and it is back at once
+        a.key(Key::Up);
+        wait(&mut a, 1000);
+        assert!(a.hold && a.reading.is_some()); // what was asked to stay stays
+        a.key(Key::Up);
+        assert_eq!((a.hold, a.reading), (false, None)); // but not after HOLD
+        for (s, f) in [("Выключите и включите прибор", &SMALL), ("Измеритель молчит", &BODY)] {
+            assert!(f.width(s) < W - 48);
+        }
     }
 
     #[test]
