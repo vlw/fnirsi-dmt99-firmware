@@ -241,6 +241,8 @@ pub struct App {
     hold: bool,
     /// REL reference: (mantissa, divisor, unit)
     rel: Option<(i32, i32, u8)>,
+    /// `ac_dc` of the REL reference
+    rel_ac: u8,
     command: Option<[u8; 10]>,
     /// highlight slide in the mode strip: steps left and the slot it starts from
     anim: u8,
@@ -298,6 +300,7 @@ impl App {
             live: None,
             hold: false,
             rel: None,
+            rel_ac: 0,
             command: Some(mode.command()),
             anim: 0,
             anim_from: 0,
@@ -463,7 +466,7 @@ impl App {
                     return false;
                 }
                 if let Some((_, _, unit)) = self.rel {
-                    if r.number().is_some() && scale(unit).0 != scale(r.unit).0 {
+                    if r.number().is_some() && (scale(unit).0 != scale(r.unit).0 || r.ac_dc != self.rel_ac) {
                         self.rel = None;
                     }
                 }
@@ -608,6 +611,7 @@ impl App {
                 }
             }
             Key::UpLong => {
+                self.rel_ac = self.reading.map_or(0, |r| r.ac_dc);
                 self.rel = match (self.rel, self.reading.and_then(|r| r.number().map(|(m, d)| (m, d, r.unit)))) {
                     (None, Some(v)) => Some(v),
                     _ => None,
@@ -1276,6 +1280,22 @@ mod tests {
             let f = if v.layout.unwrap().negative { -f } else { f };
             assert!((f as f64 - (c as f64 * 1.8 + 32.0)).abs() <= 0.5, "{c} C -> {f} F");
         }
+    }
+
+    #[test]
+    fn relative_ends_between_dc_and_ac() {
+        let mut a = App::new(Settings::default());
+        a.on_frame(Frame::Event(a.mode() as u8));
+        let dc = Reading { symbols: [1, 2, 0, 0], decimal_after: 2, unit: 6, ac_dc: 2, ..Reading::default() };
+        a.on_frame(Frame::Display(dc));
+        a.key(Key::UpLong);
+        a.on_frame(Frame::Display(Reading { symbols: [1, 2, 0, 5], ..dc }));
+        assert!(a.rel.is_some());
+        a.on_frame(Frame::Display(Reading { symbols: [10, 11, 12, 13], decimal_after: 0, unit: 1, ac_dc: 255, ..dc })); // probes off
+        assert!(a.rel.is_some());
+        let mains = Reading { symbols: [2, 3, 0, 0], decimal_after: 3, ac_dc: 1, ..dc };
+        a.on_frame(Frame::Display(mains));
+        assert_eq!((a.rel, a.prepare_value(&mains).text.as_str()), (None, "230.0"));
     }
 
     #[test]
