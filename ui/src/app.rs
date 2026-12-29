@@ -270,7 +270,12 @@ pub struct App {
     /// when the chip last said anything, and whether the card says that it is silent
     heard_at: u32,
     lost: bool,
+    /// empty battery measurements in a row
+    empty: u8,
 }
+
+/// Empty battery measurements in a row, one every 2 s, after which the meter switches off.
+const EMPTY: u8 = 5;
 
 /// 10 ms ticks without a word from the measurement chip after which its last reading is taken off the screen.
 const LOST: u32 = 300;
@@ -325,6 +330,7 @@ impl App {
             unacked_frames: 0,
             heard_at: 0,
             lost: false,
+            empty: 0,
         }
     }
 
@@ -354,6 +360,14 @@ impl App {
         };
         self.collect_result();
         dirty || lost && self.screen == Screen::Measure
+    }
+
+    /// For every measurement of the battery, one in 2 s: is it time to switch off? As the stock firmware, below 1 %.
+    /// Readings that no battery gives are a fault of the measurement. From then on the screen says why.
+    pub fn battery_empty(&mut self, inp: &Inputs) -> bool {
+        let empty = !inp.charging && inp.battery_mv > 2500 && battery_percent(inp.battery_mv) == 0;
+        self.empty = if empty { self.empty.saturating_add(1) } else { 0 };
+        self.empty >= EMPTY
     }
 
     /// A game is on screen: arrows should act on press, without long-press variants.
@@ -728,6 +742,12 @@ impl App {
 
     fn draw_band(&self, c: &mut Canvas, inp: &Inputs, value: &mut Option<Value>) {
         let en = self.s.english;
+        if self.empty >= EMPTY {
+            c.clear(BG);
+            c.text_mid(&BODY, W / 2, CARD_CY - 8, tr(en, "Батарея села", "The battery is empty"), RED);
+            c.text_mid(&SMALL, W / 2, CARD_CY + 24, tr(en, "Прибор выключается", "Switching off"), ON_SURFACE_VAR);
+            return;
+        }
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.draw(c, en, self.best[g.index()][g.level()]);
         }
@@ -1360,6 +1380,15 @@ mod tests {
         for (s, f) in [("Выключите и включите прибор", &SMALL), ("Измеритель молчит", &BODY)] {
             assert!(f.width(s) < W - 48);
         }
+    }
+
+    #[test]
+    fn empty_battery() {
+        let mut a = App::new(Settings::default());
+        let mut n = |mv, charging, times: u32| (0..times).any(|_| a.battery_empty(&Inputs { battery_mv: mv, charging }));
+        assert!(!n(3410, false, 100) && !n(3390, true, 100) && !n(0, false, 100));
+        assert!(!n(3405, false, 4) && !n(3500, false, 1) && !n(3300, false, 4)); // a dip under load
+        assert!(n(3300, false, 1));
     }
 
     #[test]
