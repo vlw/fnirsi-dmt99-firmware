@@ -604,6 +604,8 @@ impl App {
                 self.set_mode(GROUP_DOWN[i]);
             }
             Key::Ok => self.set_mode(Mode::Auto),
+            // an old "no field" next to a live wire is dangerous, and an empty card is not worth holding
+            Key::Up if !self.hold && (matches!(m, Mode::Ncv | Mode::Live) || self.reading.is_none()) => return false,
             Key::Up => {
                 self.hold = !self.hold;
                 if let (false, Some(r)) = (self.hold, self.live) {
@@ -1245,26 +1247,36 @@ mod tests {
 
     #[test]
     fn hold_freezes_only_the_display() {
-        let mut a = App::new(Settings { own_ncv: true, own_continuity: true, ..Settings::default() });
-        for (mode, off, on, hz) in [
-            (Mode::Ncv, [17; 4], [16; 4], 4000),
-            (Mode::Diode, [17, 0, 14, 17], [0, 0, 0, 3], 2700),
-        ] {
-            a.set_mode(mode);
-            a.on_frame(Frame::Event(mode as u8));
-            let r = Reading { symbols: off, decimal_after: 1, ..Reading::default() };
-            let active = Reading { symbols: on, ..r };
-            a.on_frame(Frame::Display(r));
-            a.key(Key::Up);
-            assert!(!a.on_frame(Frame::Display(active)));
-            assert_eq!(a.sound(0), Sound::Tone { hz });
-            assert_eq!(a.reading, Some(r));
-            a.key(Key::Up);
-            assert_eq!(a.reading, Some(active));
-            a.key(Key::Up);
-            assert!(!a.on_frame(Frame::Display(r)));
-            assert_eq!(a.sound(0), Sound::Mask);
-            assert_eq!(a.reading, Some(active));
+        let mut a = App::new(Settings { own_continuity: true, ..Settings::default() });
+        a.set_mode(Mode::Diode);
+        a.on_frame(Frame::Event(Mode::Diode as u8));
+        assert!(!a.key(Key::Up) && !a.hold); // no reading yet
+        let r = Reading { symbols: [17, 0, 14, 17], decimal_after: 1, ..Reading::default() };
+        let active = Reading { symbols: [0, 0, 0, 3], ..r };
+        a.on_frame(Frame::Display(r));
+        a.key(Key::Up);
+        assert!(!a.on_frame(Frame::Display(active)));
+        assert_eq!(a.sound(0), Sound::Tone { hz: 2700 });
+        assert_eq!(a.reading, Some(r));
+        a.key(Key::Up);
+        assert_eq!(a.reading, Some(active));
+        a.key(Key::Up);
+        assert!(!a.on_frame(Frame::Display(r)));
+        assert_eq!(a.sound(0), Sound::Mask);
+        assert_eq!(a.reading, Some(active));
+    }
+
+    #[test]
+    fn no_hold_where_it_would_hide_a_live_wire() {
+        for m in [Mode::Ncv, Mode::Live] {
+            let mut a = App::new(Settings::default());
+            a.set_mode(m);
+            a.on_frame(Frame::Event(m as u8));
+            a.on_frame(Frame::Display(Reading { symbols: [14, 14, 14, 14], ..Reading::default() }));
+            assert!(!a.key(Key::Up));
+            let field = Reading { symbols: [16, 16, 16, 16], ..Reading::default() };
+            assert!(a.on_frame(Frame::Display(field)));
+            assert_eq!((a.hold, a.reading), (false, Some(field)));
         }
     }
 
