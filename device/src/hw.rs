@@ -49,11 +49,12 @@ fn pin_mode(port: u32, pin: u32, mode: u32) {
     modify(reg, 0xF << sh, mode << sh);
 }
 
-/// Busy-wait in milliseconds, the same SysTick sequence as the stock firmware (HCLK/8 = 18 MHz).
+/// Busy-wait in milliseconds, the same SysTick sequence as the stock firmware (HCLK/8 = 18 MHz). Feeds the watchdog.
 pub fn delay_ms(ms: u32) {
     if ms == 0 {
         return;
     }
+    watchdog::feed();
     modify(STK + 0x04, 1, 0);
     wr(STK + 0x10, 18_000 * ms);
     wr(STK + 0x14, 0);
@@ -118,10 +119,40 @@ pub mod power {
         super::backlight::set(100);
         wr(GPIOC + BCR, 1 << 1);
         // Still running means USB power: wait for the power key, then restart.
-        while rd(GPIOC + INDR) & (1 << 2) == 0 {}
-        delay_ms(50);
-        while rd(GPIOC + INDR) & (1 << 2) != 0 {}
+        while rd(GPIOC + INDR) & (1 << 2) == 0 {
+            delay_ms(50);
+        }
+        while rd(GPIOC + INDR) & (1 << 2) != 0 {
+            delay_ms(50);
+        }
         super::clock::reset()
+    }
+}
+
+pub mod watchdog {
+    //! The independent watchdog. The power key and the power latch are software, so a firmware that hangs shows an old
+    //! reading and cannot be switched off. The reset lets go of the latch: on the battery the meter goes off, on the cable
+    //! it starts afresh. Once started, only a reset stops it.
+    use super::*;
+
+    const IWDG: u32 = 0x4000_3000;
+
+    /// 8 s by its own oscillator of 40 kHz, which may be anything from 25 to 60 kHz: 5 to 13 s.
+    pub fn start() {
+        wr(IWDG, 0xCCCC);
+        wr(IWDG, 0x5555); // the next two may be written
+        wr(IWDG + 0x04, 6); // clock / 256
+        wr(IWDG + 0x08, 1250);
+        let mut n = 0;
+        while rd(IWDG + 0x0C) & 3 != 0 && n < 1_000_000 {
+            n += 1; // they take a few periods of the slow oscillator
+        }
+        feed();
+    }
+
+    #[inline(always)]
+    pub fn feed() {
+        wr(IWDG, 0xAAAA);
     }
 }
 

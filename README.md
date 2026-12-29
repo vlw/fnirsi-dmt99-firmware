@@ -59,7 +59,7 @@ with a Material 3 interface, a PC simulator and a one-click Linux flasher.**
 | **▶ Right** | V → Ω → capacitance → continuity | DC ↔ AC voltage |
 | **◀ Left** | mA ↔ A | DC ↔ AC current |
 | **▼ Down** | °C → Hz → NCV → Live | — |
-| **▲ Up** | HOLD | REL (relative zero) |
+| **▲ Up** | HOLD (not in NCV and Live) | REL (relative zero) |
 | **● Centre** | AUTO | Settings / back |
 | **Power** | Power off (saves settings) | — |
 

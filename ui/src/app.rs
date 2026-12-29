@@ -241,6 +241,8 @@ pub struct App {
     hold: bool,
     /// REL reference: (mantissa, divisor, unit)
     rel: Option<(i32, i32, u8)>,
+    /// `ac_dc` of the REL reference
+    rel_ac: u8,
     command: Option<[u8; 10]>,
     /// highlight slide in the mode strip: steps left and the slot it starts from
     anim: u8,
@@ -265,7 +267,18 @@ pub struct App {
     /// reset confirmation dialog: Some(selected button), 0 = Отмена, 1 = Да
     confirm: Option<u8>,
     unacked_frames: u8,
+    /// when the chip last said anything, and whether the card says that it is silent
+    heard_at: u32,
+    lost: bool,
+    /// empty battery measurements in a row
+    empty: u8,
 }
+
+/// Empty battery measurements in a row, one every 2 s, after which the meter switches off.
+const EMPTY: u8 = 5;
+
+/// 10 ms ticks without a word from the measurement chip after which its last reading is taken off the screen.
+const LOST: u32 = 300;
 
 /// Display frames to wait for the chip's mode event before resending (it may still be booting).
 const ACK_FRAMES: u8 = 3;
@@ -298,6 +311,7 @@ impl App {
             live: None,
             hold: false,
             rel: None,
+            rel_ac: 0,
             command: Some(mode.command()),
             anim: 0,
             anim_from: 0,
@@ -314,6 +328,9 @@ impl App {
             now: 0,
             confirm: None,
             unacked_frames: 0,
+            heard_at: 0,
+            lost: false,
+            empty: 0,
         }
     }
 
@@ -329,12 +346,28 @@ impl App {
     /// Advance time to `t` (10 ms ticks); returns true if the screen must be redrawn.
     pub fn tick(&mut self, t: u32) -> bool {
         self.now = t;
+        let lost = !self.lost && t.wrapping_sub(self.heard_at) >= LOST;
+        if lost {
+            self.lost = true;
+            self.live = None;
+            if !self.hold {
+                self.reading = None;
+            }
+        }
         let dirty = match (self.screen, &mut self.game) {
             (Screen::Play, Some(g)) => g.tick(t),
             _ => false,
         };
         self.collect_result();
-        dirty
+        dirty || lost && self.screen == Screen::Measure
+    }
+
+    /// For every measurement of the battery, one in 2 s: is it time to switch off? As the stock firmware, below 1 %.
+    /// Readings that no battery gives are a fault of the measurement. From then on the screen says why.
+    pub fn battery_empty(&mut self, inp: &Inputs) -> bool {
+        let empty = !inp.charging && inp.battery_mv > 2500 && battery_percent(inp.battery_mv) == 0;
+        self.empty = if empty { self.empty.saturating_add(1) } else { 0 };
+        self.empty >= EMPTY
     }
 
     /// A game is on screen: arrows should act on press, without long-press variants.
@@ -419,6 +452,8 @@ impl App {
 
     /// A frame from the measurement chip; returns true if the screen must be redrawn.
     pub fn on_frame(&mut self, f: Frame) -> bool {
+        self.heard_at = self.now;
+        self.lost = false;
         match f {
             Frame::Event(id) if self.awaiting == Some(id) => {
                 self.awaiting = None;
@@ -463,7 +498,7 @@ impl App {
                     return false;
                 }
                 if let Some((_, _, unit)) = self.rel {
-                    if r.number().is_some() && scale(unit).0 != scale(r.unit).0 {
+                    if r.number().is_some() && (scale(unit).0 != scale(r.unit).0 || r.ac_dc != self.rel_ac) {
                         self.rel = None;
                     }
                 }
@@ -601,13 +636,20 @@ impl App {
                 self.set_mode(GROUP_DOWN[i]);
             }
             Key::Ok => self.set_mode(Mode::Auto),
+            // an old "no field" next to a live wire is dangerous, and an empty card is not worth holding
+            Key::Up if !self.hold && (matches!(m, Mode::Ncv | Mode::Live) || self.reading.is_none()) => return false,
             Key::Up => {
                 self.hold = !self.hold;
-                if let (false, Some(r)) = (self.hold, self.live) {
-                    self.on_frame(Frame::Display(r));
+                match self.live {
+                    _ if self.hold => {}
+                    Some(r) => {
+                        self.on_frame(Frame::Display(r));
+                    }
+                    None => self.reading = None, // the chip fell silent meanwhile
                 }
             }
             Key::UpLong => {
+                self.rel_ac = self.reading.map_or(0, |r| r.ac_dc);
                 self.rel = match (self.rel, self.reading.and_then(|r| r.number().map(|(m, d)| (m, d, r.unit)))) {
                     (None, Some(v)) => Some(v),
                     _ => None,
@@ -700,6 +742,12 @@ impl App {
 
     fn draw_band(&self, c: &mut Canvas, inp: &Inputs, value: &mut Option<Value>) {
         let en = self.s.english;
+        if self.empty >= EMPTY {
+            c.clear(BG);
+            c.text_mid(&BODY, W / 2, CARD_CY - 8, tr(en, "Батарея села", "The battery is empty"), RED);
+            c.text_mid(&SMALL, W / 2, CARD_CY + 24, tr(en, "Прибор выключается", "Switching off"), ON_SURFACE_VAR);
+            return;
+        }
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.draw(c, en, self.best[g.index()][g.level()]);
         }
@@ -774,6 +822,11 @@ impl App {
             chip(c, "REL", TERTIARY_CONT, ON_TERTIARY_CONT);
         }
         match (mode, self.reading) {
+            (_, None) if self.lost => {
+                let en = self.s.english;
+                c.text_mid(&BODY, W / 2, CARD_CY - 8, tr(en, "Измеритель молчит", "No measurements"), RED);
+                c.text_mid(&SMALL, W / 2, CARD_CY + 24, tr(en, "Выключите и включите прибор", "Switch the meter off and on"), ON_SURFACE_VAR);
+            }
             (_, None) => {} // waiting for the chip to confirm the mode: the card stays empty
             (Mode::Ncv, Some(r)) => {
                 let level = r.symbols.iter().filter(|&&s| s == 16).count() as i32;
@@ -822,7 +875,7 @@ impl App {
                 let raw = (m, d, r.unit);
                 let (mut m, d, u) = self.rel.map_or(raw, |base| difference(raw, base));
                 if u == 21 && self.s.fahrenheit {
-                    m = m * 9 / 5 + if self.rel.is_some() { 0 } else { 32 * d };
+                    m = (m * 9 + 2 * m.signum()) / 5 + if self.rel.is_some() { 0 } else { 32 * d };
                     unit = "°F";
                 } else if u != r.unit {
                     unit = Reading { unit: u, ..*r }.unit_str();
@@ -1241,27 +1294,101 @@ mod tests {
 
     #[test]
     fn hold_freezes_only_the_display() {
-        let mut a = App::new(Settings { own_ncv: true, own_continuity: true, ..Settings::default() });
-        for (mode, off, on, hz) in [
-            (Mode::Ncv, [17; 4], [16; 4], 4000),
-            (Mode::Diode, [17, 0, 14, 17], [0, 0, 0, 3], 2700),
-        ] {
-            a.set_mode(mode);
-            a.on_frame(Frame::Event(mode as u8));
-            let r = Reading { symbols: off, decimal_after: 1, ..Reading::default() };
-            let active = Reading { symbols: on, ..r };
-            a.on_frame(Frame::Display(r));
-            a.key(Key::Up);
-            assert!(!a.on_frame(Frame::Display(active)));
-            assert_eq!(a.sound(0), Sound::Tone { hz });
-            assert_eq!(a.reading, Some(r));
-            a.key(Key::Up);
-            assert_eq!(a.reading, Some(active));
-            a.key(Key::Up);
-            assert!(!a.on_frame(Frame::Display(r)));
-            assert_eq!(a.sound(0), Sound::Mask);
-            assert_eq!(a.reading, Some(active));
+        let mut a = App::new(Settings { own_continuity: true, ..Settings::default() });
+        a.set_mode(Mode::Diode);
+        a.on_frame(Frame::Event(Mode::Diode as u8));
+        assert!(!a.key(Key::Up) && !a.hold); // no reading yet
+        let r = Reading { symbols: [17, 0, 14, 17], decimal_after: 1, ..Reading::default() };
+        let active = Reading { symbols: [0, 0, 0, 3], ..r };
+        a.on_frame(Frame::Display(r));
+        a.key(Key::Up);
+        assert!(!a.on_frame(Frame::Display(active)));
+        assert_eq!(a.sound(0), Sound::Tone { hz: 2700 });
+        assert_eq!(a.reading, Some(r));
+        a.key(Key::Up);
+        assert_eq!(a.reading, Some(active));
+        a.key(Key::Up);
+        assert!(!a.on_frame(Frame::Display(r)));
+        assert_eq!(a.sound(0), Sound::Mask);
+        assert_eq!(a.reading, Some(active));
+    }
+
+    #[test]
+    fn no_hold_where_it_would_hide_a_live_wire() {
+        for m in [Mode::Ncv, Mode::Live] {
+            let mut a = App::new(Settings::default());
+            a.set_mode(m);
+            a.on_frame(Frame::Event(m as u8));
+            a.on_frame(Frame::Display(Reading { symbols: [14, 14, 14, 14], ..Reading::default() }));
+            assert!(!a.key(Key::Up));
+            let field = Reading { symbols: [16, 16, 16, 16], ..Reading::default() };
+            assert!(a.on_frame(Frame::Display(field)));
+            assert_eq!((a.hold, a.reading), (false, Some(field)));
         }
+    }
+
+    #[test]
+    fn fahrenheit_is_rounded() {
+        let a = App::new(Settings { fahrenheit: true, ..Settings::default() });
+        for c in -40..=999i32 {
+            let n = c.unsigned_abs();
+            let digit = |k: u32| (n / k % 10) as u8;
+            let r = Reading { symbols: [17, digit(100), digit(10), digit(1)], negative: c < 0, unit: 21, ..Reading::default() };
+            let v = a.prepare_value(&r);
+            let f: i32 = v.text.as_str().parse().unwrap();
+            let f = if v.layout.unwrap().negative { -f } else { f };
+            assert!((f as f64 - (c as f64 * 1.8 + 32.0)).abs() <= 0.5, "{c} C -> {f} F");
+        }
+    }
+
+    #[test]
+    fn relative_ends_between_dc_and_ac() {
+        let mut a = App::new(Settings::default());
+        a.on_frame(Frame::Event(a.mode() as u8));
+        let dc = Reading { symbols: [1, 2, 0, 0], decimal_after: 2, unit: 6, ac_dc: 2, ..Reading::default() };
+        a.on_frame(Frame::Display(dc));
+        a.key(Key::UpLong);
+        a.on_frame(Frame::Display(Reading { symbols: [1, 2, 0, 5], ..dc }));
+        assert!(a.rel.is_some());
+        a.on_frame(Frame::Display(Reading { symbols: [10, 11, 12, 13], decimal_after: 0, unit: 1, ac_dc: 255, ..dc })); // probes off
+        assert!(a.rel.is_some());
+        let mains = Reading { symbols: [2, 3, 0, 0], decimal_after: 3, ac_dc: 1, ..dc };
+        a.on_frame(Frame::Display(mains));
+        assert_eq!((a.rel, a.prepare_value(&mains).text.as_str()), (None, "230.0"));
+    }
+
+    #[test]
+    fn silent_chip_leaves_no_old_reading() {
+        let r = Frame::Display(Reading { symbols: [0, 9, 9, 7], decimal_after: 1, unit: 6, ac_dc: 2, ..Reading::default() });
+        let mut a = App::new(Settings { mode: 1, ..Settings::default() });
+        let mut t = 0;
+        let mut wait = |a: &mut App, ticks: u32| (0..ticks).filter(|_| { t += 1; a.tick(t) }).count();
+        assert_eq!(wait(&mut a, 1000), 1); // it never answered: said once
+        assert!(a.lost);
+        a.on_frame(Frame::Event(a.mode() as u8));
+        assert!(!a.lost && a.on_frame(r));
+        assert_eq!(wait(&mut a, 299), 0);
+        assert!(a.reading.is_some());
+        assert_eq!(wait(&mut a, 1), 1);
+        assert_eq!((a.reading, a.live, a.lost), (None, None, true));
+        assert!(a.on_frame(r)); // and it is back at once
+        a.key(Key::Up);
+        wait(&mut a, 1000);
+        assert!(a.hold && a.reading.is_some()); // what was asked to stay stays
+        a.key(Key::Up);
+        assert_eq!((a.hold, a.reading), (false, None)); // but not after HOLD
+        for (s, f) in [("Выключите и включите прибор", &SMALL), ("Измеритель молчит", &BODY)] {
+            assert!(f.width(s) < W - 48);
+        }
+    }
+
+    #[test]
+    fn empty_battery() {
+        let mut a = App::new(Settings::default());
+        let mut n = |mv, charging, times: u32| (0..times).any(|_| a.battery_empty(&Inputs { battery_mv: mv, charging }));
+        assert!(!n(3410, false, 100) && !n(3390, true, 100) && !n(0, false, 100));
+        assert!(!n(3405, false, 4) && !n(3500, false, 1) && !n(3300, false, 4)); // a dip under load
+        assert!(n(3300, false, 1));
     }
 
     #[test]

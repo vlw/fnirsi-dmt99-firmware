@@ -151,6 +151,7 @@ extern "C" fn main() -> ! {
     redraw_rows(&app, &inp, (0, ui::H));
     lcd::wait_vsync();
     apply_backlight(&app.s);
+    watchdog::start();
 
     let mut stream = Stream::default();
     let mut last = timer::now();
@@ -167,6 +168,7 @@ extern "C" fn main() -> ! {
         while now == last {
             now = timer::now();
         }
+        watchdog::feed();
         let elapsed = now.wrapping_sub(last);
         last = now;
         idle = idle.saturating_add(elapsed);
@@ -228,6 +230,13 @@ extern "C" fn main() -> ! {
             status = !app.in_game() && (next.charging != inp.charging
                 || battery_percent(next.battery_mv) != battery_percent(inp.battery_mv));
             inp = next;
+            if app.battery_empty(&inp) {
+                buzzer::off();
+                lcd::wait_vsync();
+                redraw_rows(&app, &inp, (0, ui::H));
+                delay_ms(3000);
+                shutdown(&app);
+            }
         }
         let off_min = app.s.auto_off_minutes();
         if off_min != 0 && idle >= off_min * 60 * 100 {
