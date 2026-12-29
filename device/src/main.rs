@@ -151,6 +151,7 @@ extern "C" fn main() -> ! {
     redraw_rows(&app, &inp, (0, ui::H));
     lcd::wait_vsync();
     apply_backlight(&app.s);
+    watchdog::start();
 
     let mut stream = Stream::default();
     let mut last = timer::now();
@@ -167,6 +168,7 @@ extern "C" fn main() -> ! {
         while now == last {
             now = timer::now();
         }
+        watchdog::feed();
         let elapsed = now.wrapping_sub(last);
         last = now;
         idle = idle.saturating_add(elapsed);
